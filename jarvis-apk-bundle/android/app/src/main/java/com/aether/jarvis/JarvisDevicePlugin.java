@@ -143,8 +143,8 @@ public class JarvisDevicePlugin extends Plugin {
     public void nativeHttpPost(PluginCall call) {
         String urlValue = call.getString("url", "");
         String body = call.getString("body", "");
-        JSObject requestHeaders = call.getObject("headers");
-        if (requestHeaders == null) requestHeaders = new JSObject();
+        JSObject headers = call.getObject("headers");
+        final JSObject requestHeaders = headers == null ? new JSObject() : headers;
         if (body.length() > 600_000) {
             call.reject("The native request body is too large.");
             return;
