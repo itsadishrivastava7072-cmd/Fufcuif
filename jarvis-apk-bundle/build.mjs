@@ -1,6 +1,6 @@
 import { build } from "esbuild";
 
-const proxyUrl = (process.env.VITE_JARVIS_PROXY_URL || process.env.PROXY_URL || "").replace(/\/+$/, "");
+const proxyUrl = (process.env.VITE_JARVIS_PROXY_URL || process.env.PROXY_URL || "https://adi.adibrazilshrivastava.workers.dev").replace(/\/+$/, "");
 
 await build({
   entryPoints: ["src/native-voice.js"],

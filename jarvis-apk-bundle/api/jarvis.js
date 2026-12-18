@@ -19,7 +19,7 @@ async function readBody(request, limit) {
 
 export default async function handler(request, response) {
   const endpoint = request.query?.endpoint;
-  if (endpoint !== "chat" && endpoint !== "transcribe") {
+  if (endpoint !== "chat" && endpoint !== "transcribe" && endpoint !== "health") {
     response.status(404).json({ error: "Not found." });
     return;
   }
@@ -30,7 +30,7 @@ export default async function handler(request, response) {
     headers.delete("host");
     const body = request.method === "GET" || request.method === "HEAD"
       ? undefined
-      : await readBody(request, endpoint === "chat" ? 600 * 1024 : 22 * 1024 * 1024);
+      : await readBody(request, endpoint === "transcribe" ? 22 * 1024 * 1024 : 600 * 1024);
     const proxyRequest = new Request(url, {
       method: request.method,
       headers,

@@ -2,13 +2,13 @@
 
 This folder contains the orb-first **JARVIS** app and its Capacitor Android wrapper. The intro reads “MADE IN INDIA / BY / ADITYA SHRIVASTAVA.” The app name shown on the phone is JARVIS.
 
-The app uses Groq Llama chat and Whisper multilingual transcription through a serverless proxy. Users do not enter or ship any API key. The first-time owner must deploy the proxy, save its URL as GitHub Actions secret `JARVIS_PROXY_URL`, and set the Groq key as a hosting-provider secret; see [`proxy/README.md`](proxy/README.md). Until that setup is complete, the app cannot connect to AI. Proxy headers and CORS are not authentication; read the proxy security notes before sharing a public build.
+The app uses Groq Llama chat and Whisper multilingual transcription through a serverless proxy. Users do not enter or ship any API key. The app defaults to `https://adi.adibrazilshrivastava.workers.dev`; set `VITE_JARVIS_PROXY_URL` when building to use a different deployment, and configure the Groq key as a hosting-provider secret; see [`proxy/README.md`](proxy/README.md). Until the proxy is deployed and configured, AI chat cannot connect. Proxy headers and CORS are not authentication; read the proxy security notes before sharing a public build.
 
-Voice input supports automatic language detection, English, and Hindi/Hinglish. Android uses native microphone capture and TTS. Device actions include opening supported apps, YouTube search, alarms, flashlight, Android settings, wake-screen/keyguard prompt, and optional explicitly enabled Accessibility-service Home/Back. JARVIS never bypasses device authentication. The app builds a **debug APK**; it is not a Play Store-signed release.
+Voice input supports English and Hindi/Hinglish with native speech-recognition fallback. Android uses native microphone capture and TTS. Wake-word listening is off by default, foreground-only, and automatically sleeps when idle or on low battery. Device actions include opening supported apps, calls and WhatsApp via Android intents, alarms, flashlight, ringer mode, Android settings, wake-screen/keyguard prompt, and optional explicitly enabled Accessibility-service Home/Back. JARVIS never bypasses device authentication. The app builds a **debug APK**; it is not a Play Store-signed release.
 
 ## Build on GitHub
 
-Run **Actions → Build JARVIS APK → Run workflow**. The workflow uploads `app-debug.apk` as the `jarvis-debug-apk` artifact.
+Push to `main` or run **Actions → Build JARVIS APK → Run workflow**. The workflow uploads the debug APK as the `JARVIS` artifact and copies it to `JARVIS.apk`.
 
 ## Build locally
 

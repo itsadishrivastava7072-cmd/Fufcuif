@@ -2,6 +2,7 @@ package com.aether.jarvis;
 
 import android.os.Bundle;
 import androidx.activity.EdgeToEdge;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -11,6 +12,28 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(JarvisDevicePlugin.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+    }
+
+    @Override
+    public void onPause() {
+        dispatchAppVisibilityEvent("jarvis:background");
+        super.onPause();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        dispatchAppVisibilityEvent("jarvis:foreground");
+    }
+
+    private void dispatchAppVisibilityEvent(String eventName) {
+        Bridge bridge = getBridge();
+        if (bridge != null && bridge.getWebView() != null) {
+            bridge.getWebView().evaluateJavascript(
+                "window.dispatchEvent(new Event('" + eventName + "'))",
+                null
+            );
+        }
     }
 
     public void showOnLockScreen() {

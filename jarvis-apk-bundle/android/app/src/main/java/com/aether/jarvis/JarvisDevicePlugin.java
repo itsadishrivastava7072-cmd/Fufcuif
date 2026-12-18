@@ -2,14 +2,23 @@ package com.aether.jarvis;
 
 import android.Manifest;
 import android.app.KeyguardManager;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.database.Cursor;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CameraManager;
+import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.AlarmClock;
+import android.provider.ContactsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import androidx.annotation.NonNull;
@@ -20,15 +29,27 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 @CapacitorPlugin(
     name = "JarvisDevice",
-    permissions = { @Permission(alias = "camera", strings = { Manifest.permission.CAMERA }) }
+    permissions = {
+        @Permission(alias = "camera", strings = { Manifest.permission.CAMERA }),
+        @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS })
+    }
 )
 public class JarvisDevicePlugin extends Plugin {
+    private static final String PROXY_HOST = "adi.adibrazilshrivastava.workers.dev";
     private static final Map<String, String> APP_PACKAGES = createAppPackages();
 
     private static Map<String, String> createAppPackages() {
@@ -50,10 +71,7 @@ public class JarvisDevicePlugin extends Plugin {
         String requestedPackage = call.getString("packageName");
         try {
             if (appName.equals("youtube") && !query.isEmpty()) {
-                Intent search = new Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://www.youtube.com/results").buildUpon().appendQueryParameter("search_query", query).build()
-                );
+                Intent search = new Intent(Intent.ACTION_VIEW, youtubeVideoUri(query));
                 search.setPackage(APP_PACKAGES.get("youtube"));
                 startIntentWithBrowserFallback(search);
                 call.resolve();
@@ -99,6 +117,245 @@ public class JarvisDevicePlugin extends Plugin {
         } catch (Exception error) {
             call.reject("Could not open the requested app.", error);
         }
+    }
+
+    private Uri youtubeVideoUri(String query) {
+        String trimmed = query.trim();
+        if (trimmed.matches("[A-Za-z0-9_-]{11}")) {
+            return Uri.parse("https://www.youtube.com/watch?v=" + Uri.encode(trimmed));
+        }
+        Uri supplied = Uri.parse(trimmed);
+        String host = supplied.getHost();
+        if (host != null && (host.equalsIgnoreCase("youtu.be") || host.equalsIgnoreCase("youtube.com") ||
+            host.equalsIgnoreCase("www.youtube.com") || host.equalsIgnoreCase("m.youtube.com"))) {
+            String videoId = supplied.getQueryParameter("v");
+            if (videoId == null && host.equalsIgnoreCase("youtu.be")) videoId = supplied.getLastPathSegment();
+            if (videoId != null && videoId.matches("[A-Za-z0-9_-]{11}")) {
+                return Uri.parse("https://www.youtube.com/watch?v=" + Uri.encode(videoId));
+            }
+        }
+        return Uri.parse("https://www.youtube.com/results").buildUpon()
+            .appendQueryParameter("search_query", trimmed)
+            .build();
+    }
+
+    @PluginMethod
+    public void nativeHttpPost(PluginCall call) {
+        String urlValue = call.getString("url", "");
+        String body = call.getString("body", "");
+        JSObject requestHeaders = call.getObject("headers");
+        if (requestHeaders == null) requestHeaders = new JSObject();
+        if (body.length() > 600_000) {
+            call.reject("The native request body is too large.");
+            return;
+        }
+        try {
+            URL url = new URL(urlValue);
+            if (!"https".equalsIgnoreCase(url.getProtocol()) || !PROXY_HOST.equalsIgnoreCase(url.getHost())) {
+                call.reject("Native HTTP is restricted to the configured JARVIS proxy.");
+                return;
+            }
+        } catch (Exception error) {
+            call.reject("The native request URL is invalid.", error);
+            return;
+        }
+        new Thread(() -> {
+            HttpURLConnection connection = null;
+            try {
+                connection = (HttpURLConnection) new URL(urlValue).openConnection();
+                connection.setRequestMethod("POST");
+                connection.setConnectTimeout(12_000);
+                connection.setReadTimeout(12_000);
+                connection.setDoOutput(true);
+                Iterator<String> headerKeys = requestHeaders.keys();
+                while (headerKeys.hasNext()) {
+                    String key = headerKeys.next();
+                    connection.setRequestProperty(key, requestHeaders.getString(key));
+                }
+                try (OutputStream output = connection.getOutputStream()) {
+                    output.write(body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+                int status = connection.getResponseCode();
+                InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                String responseBody = "";
+                if (stream != null) {
+                    try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, java.nio.charset.StandardCharsets.UTF_8))) {
+                        responseBody = reader.lines().collect(Collectors.joining("\n"));
+                    }
+                }
+                call.resolve(new JSObject().put("status", status).put("body", responseBody));
+            } catch (Exception error) {
+                call.reject("The native JARVIS proxy request failed.", error);
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        }, "jarvis-native-http").start();
+    }
+
+    @PluginMethod
+    public void makeCall(PluginCall call) {
+        String contactName = call.getString("contactName", "").trim();
+        if (contactName.isEmpty()) {
+            openDialer(call, call.getString("phoneNumber", ""));
+            return;
+        }
+        if (getPermissionState("contacts") != com.getcapacitor.PermissionState.GRANTED) {
+            requestPermissionForAlias("contacts", call, "makeCallContactPermissionResult");
+            return;
+        }
+        dialContact(call);
+    }
+
+    @PermissionCallback
+    private void makeCallContactPermissionResult(PluginCall call) {
+        if (getPermissionState("contacts") != com.getcapacitor.PermissionState.GRANTED) {
+            call.reject("Contacts permission is required to look up that contact.");
+            return;
+        }
+        dialContact(call);
+    }
+
+    private void dialContact(PluginCall call) {
+        String number = findContactNumber(call.getString("contactName", ""));
+        if (number == null) {
+            call.reject("No phone number was found for that contact.");
+            return;
+        }
+        openDialer(call, number);
+    }
+
+    private void openDialer(PluginCall call, String phoneNumber) {
+        String number = phoneNumber == null ? "" : phoneNumber.trim();
+        if (number.isEmpty()) {
+            call.reject("Provide a phone number or contact name.");
+            return;
+        }
+        try {
+            Intent intent = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + Uri.encode(number)))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getActivity().startActivity(intent);
+            call.resolve();
+        } catch (Exception error) {
+            call.reject("Could not open the phone dialer.", error);
+        }
+    }
+
+    @PluginMethod
+    public void sendWhatsApp(PluginCall call) {
+        String contactName = call.getString("contactName", "").trim();
+        if (!contactName.isEmpty() && getPermissionState("contacts") != com.getcapacitor.PermissionState.GRANTED) {
+            requestPermissionForAlias("contacts", call, "whatsAppContactPermissionResult");
+            return;
+        }
+        sendWhatsAppMessage(call);
+    }
+
+    @PermissionCallback
+    private void whatsAppContactPermissionResult(PluginCall call) {
+        if (getPermissionState("contacts") != com.getcapacitor.PermissionState.GRANTED) {
+            call.reject("Contacts permission is required to look up that contact.");
+            return;
+        }
+        sendWhatsAppMessage(call);
+    }
+
+    private void sendWhatsAppMessage(PluginCall call) {
+        String number = call.getString("phoneNumber", "").trim();
+        String contactName = call.getString("contactName", "").trim();
+        if (number.isEmpty() && !contactName.isEmpty()) number = findContactNumber(contactName);
+        if (number == null || number.isEmpty()) {
+            call.reject("Provide a phone number or a contact with a saved phone number.");
+            return;
+        }
+        String normalized = number.replaceAll("[^0-9+]", "");
+        if (normalized.matches("\\d{10}")) normalized = "+91" + normalized;
+        String message = call.getString("message", "");
+        try {
+            Uri uri = Uri.parse("https://api.whatsapp.com/send").buildUpon()
+                .appendQueryParameter("phone", normalized)
+                .appendQueryParameter("text", message)
+                .build();
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri)
+                .setPackage("com.whatsapp")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getActivity().startActivity(intent);
+            call.resolve();
+        } catch (Exception error) {
+            call.reject("Could not open WhatsApp. Check that it is installed.", error);
+        }
+    }
+
+    private String findContactNumber(String contactName) {
+        if (contactName == null || contactName.trim().isEmpty()) return null;
+        try (Cursor cursor = getContext().getContentResolver().query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            new String[] { ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME },
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+            new String[] { "%" + contactName.trim() + "%" },
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " COLLATE NOCASE ASC"
+        )) {
+            if (cursor != null && cursor.moveToFirst()) {
+                return cursor.getString(cursor.getColumnIndexOrThrow(ContactsContract.CommonDataKinds.Phone.NUMBER));
+            }
+        } catch (Exception error) {
+            android.util.Log.e("JarvisDevice", "Could not look up contact.", error);
+        }
+        return null;
+    }
+
+    @PluginMethod
+    public void getDeviceStatus(PluginCall call) {
+        BatteryManager battery = (BatteryManager) getContext().getSystemService(BatteryManager.class);
+        int level = battery == null ? -1 : battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+        Intent batteryIntent = getContext().registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        int status = batteryIntent == null ? -1 : batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        boolean charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL;
+        ConnectivityManager connectivity = (ConnectivityManager) getContext().getSystemService(ConnectivityManager.class);
+        Network network = connectivity == null ? null : connectivity.getActiveNetwork();
+        NetworkCapabilities capabilities = network == null || connectivity == null ? null : connectivity.getNetworkCapabilities(network);
+        boolean connected = capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        call.resolve(new JSObject().put("batteryPercent", level).put("charging", charging).put("networkConnected", connected));
+    }
+
+    @PluginMethod
+    public void setRingerMode(PluginCall call) {
+        String mode = call.getString("mode", "").toLowerCase(Locale.ROOT);
+        int ringerMode;
+        switch (mode) {
+            case "normal": ringerMode = AudioManager.RINGER_MODE_NORMAL; break;
+            case "vibrate": ringerMode = AudioManager.RINGER_MODE_VIBRATE; break;
+            case "silent": ringerMode = AudioManager.RINGER_MODE_SILENT; break;
+            default:
+                call.reject("Ringer mode must be normal, vibrate, or silent.");
+                return;
+        }
+        if (ringerMode == AudioManager.RINGER_MODE_SILENT) {
+            NotificationManager notifications = (NotificationManager) getContext().getSystemService(NotificationManager.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && notifications != null && !notifications.isNotificationPolicyAccessGranted()) {
+                call.reject("Allow JARVIS to manage Do Not Disturb access in Android settings before enabling silent mode.");
+                return;
+            }
+        }
+        try {
+            AudioManager audio = (AudioManager) getContext().getSystemService(AudioManager.class);
+            if (audio == null) throw new IllegalStateException("Audio service is unavailable.");
+            audio.setRingerMode(ringerMode);
+            call.resolve();
+        } catch (Exception error) {
+            call.reject("Could not change the ringer mode.", error);
+        }
+    }
+
+    @PluginMethod
+    public void isAccessibilityEnabled(PluginCall call) {
+        String enabledServices = Settings.Secure.getString(
+            getContext().getContentResolver(),
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        );
+        String ownService = new ComponentName(getContext(), JarvisAccessibilityService.class).flattenToString();
+        boolean enabled = enabledServices != null && enabledServices.toLowerCase(Locale.ROOT)
+            .contains(ownService.toLowerCase(Locale.ROOT));
+        call.resolve(new JSObject().put("enabled", enabled));
     }
 
     private void startIntentWithBrowserFallback(Intent intent) {

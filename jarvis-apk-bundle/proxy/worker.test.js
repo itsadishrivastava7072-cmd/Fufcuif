@@ -21,6 +21,16 @@ test("does not proxy chat until the owner configures the server-side Groq secret
   assert.match((await response.json()).error, /owner must deploy/i);
 });
 
+test("provides an on-demand health response without requiring the Groq secret", async () => {
+  const response = await handleRequest(new Request("https://proxy.example/health", {
+    method: "POST",
+    headers: appHeader,
+    body: "{}"
+  }), {});
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { status: "ok" });
+});
+
 test("rejects browser requests from origins outside the configured allowlist", async () => {
   const response = await handleRequest(new Request("https://proxy.example/chat", {
     method: "POST",
@@ -69,6 +79,59 @@ test("forwards structured multilingual chat with the secret only in the upstream
   }
 });
 
+test("adds bounded saved user facts to the Groq system prompt", async () => {
+  const originalFetch = globalThis.fetch;
+  let upstreamBody;
+  globalThis.fetch = async (_url, options) => {
+    upstreamBody = JSON.parse(options.body);
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify({ reply: "Noted.", action: { type: "none" } }) } }]
+    });
+  };
+  try {
+    const response = await handleRequest(new Request("https://proxy.example/chat", {
+      method: "POST",
+      headers: { ...appHeader, "content-type": "application/json", "cf-connecting-ip": "memory-test" },
+      body: JSON.stringify({
+        messages: [{ role: "user", content: "Hi" }],
+        memory: ["I prefer Hindi replies."]
+      })
+    }), { GROQ_API_KEY: "server-only-secret" });
+    assert.equal(response.status, 200);
+    assert.match(upstreamBody.messages[0].content, /I prefer Hindi replies/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("adds a live web snippet for current-information questions", async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedUrls = [];
+  let upstreamBody;
+  globalThis.fetch = async (url, options) => {
+    requestedUrls.push(String(url));
+    if (String(url).includes("api.duckduckgo.com")) {
+      return Response.json({ AbstractText: "Live match score: 2-1." });
+    }
+    upstreamBody = JSON.parse(options.body);
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify({ reply: "The score is 2-1.", action: { type: "none" } }) } }]
+    });
+  };
+  try {
+    const response = await handleRequest(new Request("https://proxy.example/chat", {
+      method: "POST",
+      headers: { ...appHeader, "content-type": "application/json", "cf-connecting-ip": "search-test" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "What is the current cricket score?" }] })
+    }), { GROQ_API_KEY: "server-only-secret" });
+    assert.equal(response.status, 200);
+    assert.match(requestedUrls[0], /api\.duckduckgo\.com/);
+    assert.match(upstreamBody.messages[1].content, /Live match score: 2-1/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("discards unsupported device actions returned by the AI", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => Response.json({
@@ -90,6 +153,37 @@ test("discards unsupported device actions returned by the AI", async () => {
     const data = await response.json();
     assert.equal(response.status, 200);
     assert.deepEqual(data.action, { type: "none" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("passes validated contact-based Android actions to the app", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          reply: "Opening a WhatsApp message.",
+          action: { type: "send_whatsapp", phoneNumber: "", contactName: "Riya", message: "I am running late." }
+        })
+      }
+    }]
+  });
+  try {
+    const response = await handleRequest(new Request("https://proxy.example/chat", {
+      method: "POST",
+      headers: { ...appHeader, "content-type": "application/json", "cf-connecting-ip": "contact-action-test" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "Message Riya on WhatsApp" }] })
+    }), { GROQ_API_KEY: "server-only-secret" });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(data.action, {
+      type: "send_whatsapp",
+      phoneNumber: "",
+      contactName: "Riya",
+      message: "I am running late."
+    });
   } finally {
     globalThis.fetch = originalFetch;
   }

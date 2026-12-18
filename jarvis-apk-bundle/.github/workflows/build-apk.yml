@@ -3,12 +3,8 @@ name: Build Android APK
 on:
   workflow_dispatch:
   push:
-    paths:
-      - "www/**"
-      - "android/**"
-      - "package.json"
-      - "capacitor.config.json"
-      - ".github/workflows/build-apk.yml"
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -32,17 +28,28 @@ jobs:
           java-version: "21"
 
       - name: Install dependencies
+        working-directory: jarvis-apk-bundle
         run: npm ci
 
-      - name: Build debug APK
+      - name: Build and sync Android app
+        working-directory: jarvis-apk-bundle
+        env:
+          VITE_JARVIS_PROXY_URL: https://adi.adibrazilshrivastava.workers.dev
         run: |
+          npm run build
           npx cap sync android
-          cd android
-          ./gradlew assembleDebug
+
+      - name: Build debug APK
+        working-directory: jarvis-apk-bundle/android
+        run: ./gradlew assembleDebug
+
+      - name: Copy APK
+        working-directory: jarvis-apk-bundle
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk JARVIS.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: jarvis-aether-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: JARVIS
+          path: jarvis-apk-bundle/JARVIS.apk
           if-no-files-found: error
