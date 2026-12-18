@@ -3,9 +3,8 @@ name: Build JARVIS APK
 on:
   workflow_dispatch:
   push:
-    paths:
-      - "jarvis-apk-bundle/**"
-      - ".github/workflows/build-apk.yml"
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -39,18 +38,19 @@ jobs:
 
       - name: Sync Capacitor and build APK
         env:
-          VITE_JARVIS_PROXY_URL: https://workers.dev
+          VITE_JARVIS_PROXY_URL: https://adi.adibrazilshrivastava.workers.dev
         run: |
           npm run build
           npx cap sync android
           cd android
           chmod +x gradlew
           ./gradlew assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/JARVIS.apk
+          cd ..
+          cp android/app/build/outputs/apk/debug/app-debug.apk JARVIS.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: JARVIS
-          path: jarvis-apk-bundle/android/app/build/outputs/apk/debug/JARVIS.apk
+          path: jarvis-apk-bundle/JARVIS.apk
           

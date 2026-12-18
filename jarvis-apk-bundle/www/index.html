@@ -235,6 +235,11 @@
     }
     .text-button { color: #a9bfcd; }
     .save-button { color: #00131c; border-color: transparent; background: linear-gradient(135deg,#62e3ff,#3ba8ff); font-weight: 700; }
+    .memory-list { display: grid; gap: 8px; max-height: 120px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+    .memory-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; color: #aec2cf; font-size: .75rem; line-height: 1.4; }
+    .memory-list button { flex: 0 0 auto; padding: 2px 6px; color: var(--cyan); border: 1px solid var(--line); border-radius: 6px; background: transparent; }
+    .health-status { min-height: 18px; color: var(--muted); font: .64rem var(--mono); line-height: 1.5; }
+    body.paused-motion *, body.paused-motion *::before, body.paused-motion *::after { animation-play-state: paused !important; }
     #commandDialog { width: min(520px, calc(100% - 24px)); }
     .command-form { display: flex; gap: 8px; }
     .command-form input { flex: 1; min-width: 0; }
@@ -350,6 +355,19 @@
         <label>DEVICE VOICE PITCH <span class="range-row"><input id="speechPitch" type="range" min="0.7" max="1.3" step="0.05"><output class="range-value" id="speechPitchValue">1.0×</output></span></label>
         <label class="toggle-row" for="autoSpeak">Speak answers automatically<input id="autoSpeak" type="checkbox"></label>
         <label class="toggle-row" for="reduceMotion">Reduce orb motion<input id="reduceMotion" type="checkbox"></label>
+        <label class="toggle-row" for="wakeWord">Wake Word Mode (Hey JARVIS)<input id="wakeWord" type="checkbox"></label>
+        <p class="hint">Wake listening runs only while JARVIS is open. It sleeps after 2 minutes idle or below 20% battery.</p>
+      </section>
+      <section class="settings-section">
+        <h2 class="section-title">SYSTEM HEALTH &amp; AUTO-REPAIR</h2>
+        <button class="text-button" id="diagnosticsButton" type="button">RUN SYSTEM DIAGNOSTICS</button>
+        <p class="health-status" id="healthStatus" aria-live="polite"></p>
+      </section>
+      <section class="settings-section">
+        <h2 class="section-title">LONG-TERM MEMORY</h2>
+        <p class="hint">Remembered facts stay on this device and are sent with your chat prompts.</p>
+        <ul class="memory-list" id="memoryList"></ul>
+        <button class="text-button" id="clearSavedMemory" type="button">DELETE SAVED FACTS</button>
       </section>
       <div class="dialog-actions">
         <button class="text-button" id="clearMemory" type="button">CLEAR CHAT MEMORY</button>
@@ -371,26 +389,35 @@
       rate: 1,
       pitch: 1,
       autoSpeak: true,
-      reduceMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      reduceMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+      wakeWord: false
     };
     const STORAGE_KEY = "jarvis_settings_v3";
+    const MEMORY_KEY = "jarvis_memory";
     let savedSettings = {};
+    let savedFacts = [];
     try {
       savedSettings = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
     }
     catch (error) { console.warn("Could not read saved JARVIS settings.", error); }
+    try {
+      const memory = JSON.parse(localStorage.getItem(MEMORY_KEY) || "[]");
+      if (Array.isArray(memory)) savedFacts = memory.filter(fact => typeof fact === "string").slice(0, 50);
+    } catch (error) { console.warn("Could not read saved JARVIS memory.", error); }
     const settings = { ...DEFAULTS, ...savedSettings };
     if (!["auto", "en", "hi"].includes(settings.language)) settings.language = DEFAULTS.language;
     localStorage.removeItem("jarvis_gemini_key");
     localStorage.removeItem("jarvis_eleven_key");
     localStorage.removeItem("jarvis_settings_v2");
-    const state = { status: "IDLE", history: [], recognition: null, recording: false, audio: null, requestController: null };
+    const state = { status: "IDLE", history: [], recognition: null, recording: false, audio: null, requestController: null, wakeLoop: false, wakeStarting: false, wakeStartVersion: 0, wakeIdleTimer: null, wakePausedForBattery: false, androidPaused: false };
     const $ = id => document.getElementById(id);
     const canvas = $("visualizer");
     const ctx = canvas.getContext("2d");
     let phase = 0;
     let animationRunning = false;
+    let animationFrame;
     let responseTimer;
+    let watchedBattery;
 
     function setStatus(status, message) {
       state.status = status;
@@ -404,6 +431,34 @@
       };
       $("statusLine").textContent = message || captions[status] || status;
       $("footerHint").textContent = status === "IDLE" ? "TAP THE ORB TO CONNECT" : "JARVIS // " + status;
+    }
+    function storeMemory() {
+      localStorage.setItem(MEMORY_KEY, JSON.stringify(savedFacts));
+      renderMemory();
+    }
+    function renderMemory() {
+      const list = $("memoryList");
+      list.replaceChildren();
+      for (const [index, fact] of savedFacts.entries()) {
+        const item = document.createElement("li");
+        const text = document.createElement("span");
+        text.textContent = fact;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "DELETE";
+        remove.setAttribute("aria-label", "Delete saved memory");
+        remove.addEventListener("click", () => {
+          savedFacts.splice(index, 1);
+          storeMemory();
+        });
+        item.append(text, remove);
+        list.append(item);
+      }
+      if (!savedFacts.length) {
+        const empty = document.createElement("li");
+        empty.textContent = "No saved facts.";
+        list.append(empty);
+      }
     }
     function showResponse(text) {
       $("responseLine").textContent = text;
@@ -426,6 +481,7 @@
       $("speechPitchValue").value = Number(settings.pitch).toFixed(2).replace(/0$/, "") + "×";
       $("autoSpeak").checked = settings.autoSpeak;
       $("reduceMotion").checked = settings.reduceMotion;
+      $("wakeWord").checked = settings.wakeWord;
       document.body.classList.toggle("reduce-motion", settings.reduceMotion);
     }
     function resizeCanvas() {
@@ -440,6 +496,11 @@
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
     function drawOrb() {
+      if (document.visibilityState === "hidden") {
+        animationRunning = false;
+        animationFrame = undefined;
+        return;
+      }
       const width = canvas.clientWidth;
       const height = canvas.clientHeight;
       const cx = width / 2;
@@ -474,16 +535,25 @@
       ctx.shadowBlur = 0;
       if (!settings.reduceMotion) {
         phase += .012;
-        requestAnimationFrame(drawOrb);
-      } else animationRunning = false;
+        animationFrame = requestAnimationFrame(drawOrb);
+      } else {
+        animationRunning = false;
+        animationFrame = undefined;
+      }
     }
     function refreshOrb() {
       resizeCanvas();
+      if (document.visibilityState === "hidden") return;
       if (settings.reduceMotion) drawOrb();
       else if (!animationRunning) {
         animationRunning = true;
-        requestAnimationFrame(drawOrb);
+        animationFrame = requestAnimationFrame(drawOrb);
       }
+    }
+    function pauseOrb() {
+      if (animationFrame !== undefined) cancelAnimationFrame(animationFrame);
+      animationFrame = undefined;
+      animationRunning = false;
     }
     async function stopPlayback() {
       if (state.audio) {
@@ -580,20 +650,318 @@
             : device.openSystemSetting({ setting: action.setting });
         case "navigation":
           return device.performNavigation({ action: action.action });
+        case "make_call":
+          return device.makeCall({ phoneNumber: action.phoneNumber || "", contactName: action.contactName || "" });
+        case "send_whatsapp":
+          return device.sendWhatsApp({
+            phoneNumber: action.phoneNumber || "",
+            contactName: action.contactName || "",
+            message: action.message || ""
+          });
+        case "get_device_status":
+          return device.getDeviceStatus();
+        case "set_ringer_mode":
+          return device.setRingerMode({ mode: action.mode });
         default:
           throw new Error("That device action is not supported.");
+      }
+    }
+    function handleMemoryCommand(question) {
+      const remember = question.match(/^(?:jarvis[:,]?\s*)?(?:please\s+)?remember(?:\s+that)?\s+(.+)$/i) ||
+        question.match(/^(?:jarvis[:,]?\s*)?(?:yaad rakhna|याद रखना)\s*[:,-]?\s*(.+)$/i);
+      if (remember?.[1]) {
+        const fact = remember[1].trim().slice(0, 300);
+        if (!savedFacts.some(item => item.toLowerCase() === fact.toLowerCase())) savedFacts.unshift(fact);
+        savedFacts = savedFacts.slice(0, 50);
+        storeMemory();
+        showResponse("I’ll remember that on this device.");
+        setStatus("IDLE");
+        return true;
+      }
+      const forget = question.match(/^(?:jarvis[:,]?\s*)?(?:please\s+)?forget(?:\s+that)?(?:\s+(.+))?$/i) ||
+        question.match(/^(?:jarvis[:,]?\s*)?(?:bhool jao|भूल जाओ)(?:\s+(.+))?$/i);
+      if (forget) {
+        const target = forget[1]?.trim().toLowerCase();
+        savedFacts = target
+          ? savedFacts.filter(fact => !fact.toLowerCase().includes(target))
+          : [];
+        storeMemory();
+        showResponse(target ? "I removed matching saved facts." : "Saved memory cleared.");
+        setStatus("IDLE");
+        return true;
+      }
+      return false;
+    }
+    function parseOfflineIntent(question) {
+      const text = question.trim().toLowerCase().replace(/[.!?।]+$/g, "");
+      const open = text.match(/^(?:jarvis[:,]?\s*)?(?:please\s+)?(?:open|launch|start|khol(?:o)?|chalao|खोलो)\s+(.+)$/i);
+      if (open) {
+        const target = open[1].trim();
+        const apps = [
+          ["youtube", /\byoutube\b|यूट्यूब/],
+          ["whatsapp", /\bwhats\s?app\b|वॉट्सऐप|व्हाट्सएप/],
+          ["instagram", /\binstagram\b|इंस्टाग्राम/],
+          ["chrome", /\bchrome\b/],
+          ["spotify", /\bspotify\b/],
+          ["maps", /\bmaps?\b|गूगल मैप/],
+          ["camera", /\bcamera\b|कैमरा/],
+          ["calculator", /\bcalculator\b|कैलकुलेटर/],
+          ["settings", /\bsettings?\b|सेटिंग्स/],
+          ["gallery", /\bgallery\b|गैलरी/]
+        ];
+        const selected = apps.find(([, pattern]) => pattern.test(target));
+        if (selected) {
+          const query = selected[0] === "youtube"
+            ? target.replace(/\b(?:youtube|यूट्यूब)\b/gi, "").replace(/\b(?:on|par|pe|में)\b/gi, "").trim()
+            : "";
+          return { type: "open_app", app: selected[0], query };
+        }
+      }
+      if (/\b(?:flashlight|torch)\b|टॉर्च/.test(text)) {
+        if (/\b(?:on|start)\b|चालू|जलाओ/.test(text)) return { type: "toggle_flashlight", enabled: true };
+        if (/\b(?:off|stop)\b|बंद|बुझाओ/.test(text)) return { type: "toggle_flashlight", enabled: false };
+      }
+      if (/\bbattery\b|बैटरी/.test(text) && /\b(?:check|status|level|percent|how much|kitni)\b|कितनी|स्थिति/.test(text)) {
+        return { type: "get_device_status" };
+      }
+      const ringer = text.match(/\b(?:silent|vibrate|normal|ringer)\b|(?:साइलेंट|वाइब्रेट|कंपन|सामान्य)/);
+      if (ringer) {
+        if (/\b(?:silent)\b|साइलेंट/.test(text)) return { type: "set_ringer_mode", mode: "silent" };
+        if (/\b(?:vibrate|vibration)\b|वाइब्रेट|कंपन/.test(text)) return { type: "set_ringer_mode", mode: "vibrate" };
+        if (/\b(?:normal)\b|सामान्य/.test(text)) return { type: "set_ringer_mode", mode: "normal" };
+      }
+      const call = text.match(/^(?:jarvis[:,]?\s*)?(?:please\s+)?(?:call|dial|phone|कॉल करो|फोन करो)\s+(.+)$/i);
+      if (call) {
+        const target = call[1].trim();
+        return /^\+?[\d\s()-]+$/.test(target)
+          ? { type: "make_call", phoneNumber: target, contactName: "" }
+          : { type: "make_call", phoneNumber: "", contactName: target };
+      }
+      return null;
+    }
+    async function runOfflineIntent(action) {
+      try {
+        const result = await executeDeviceAction(action);
+        if (action.type === "get_device_status") {
+          showResponse(`Battery ${result.batteryPercent}%. ${result.charging ? "Charging." : "Not charging."} Network ${result.networkConnected ? "connected." : "offline."}`);
+        } else {
+          showResponse("Done.");
+        }
+        setStatus("IDLE");
+        await speak($("responseLine").textContent, settings.language);
+      } catch (error) {
+        showResponse(error.message || "That device action could not be completed.");
+        setStatus("IDLE", "DEVICE ACTION FAILED");
+      }
+    }
+    async function wakeBatteryIsLow() {
+      try {
+        let percent = -1;
+        if (window.JarvisNativeVoice?.isNative) {
+          percent = (await window.JarvisDevice.getDeviceStatus()).batteryPercent;
+        } else if (navigator.getBattery) {
+          percent = Math.round((await navigator.getBattery()).level * 100);
+        }
+        return percent >= 0 && percent < 20;
+      } catch (error) {
+        console.warn("Could not check battery for wake-word mode.", error);
+        return false;
+      }
+    }
+    function playWakeChime() {
+      try {
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContext) return;
+        const audio = new AudioContext();
+        const oscillator = audio.createOscillator();
+        const gain = audio.createGain();
+        oscillator.frequency.value = 880;
+        gain.gain.setValueAtTime(.08, audio.currentTime);
+        gain.gain.exponentialRampToValueAtTime(.001, audio.currentTime + .12);
+        oscillator.connect(gain).connect(audio.destination);
+        oscillator.start();
+        oscillator.stop(audio.currentTime + .12);
+        oscillator.addEventListener("ended", () => audio.close(), { once: true });
+      } catch (error) {
+        console.warn("Could not play the wake-word chime.", error);
+      }
+    }
+    async function stopWakeWord() {
+      state.wakeStartVersion += 1;
+      state.wakeLoop = false;
+      state.wakeStarting = false;
+      clearTimeout(state.wakeIdleTimer);
+      state.wakeIdleTimer = null;
+      if (state.recognition?.wake) await stopListening(true);
+    }
+    async function startWakeWord() {
+      if (!settings.wakeWord || document.visibilityState === "hidden" || state.androidPaused || state.wakeLoop || state.wakeStarting ||
+        $("settingsDialog").open || state.wakePausedForBattery) return;
+      const startVersion = ++state.wakeStartVersion;
+      state.wakeStarting = true;
+      if (await wakeBatteryIsLow()) {
+        if (startVersion !== state.wakeStartVersion) return;
+        state.wakeStarting = false;
+        state.wakePausedForBattery = true;
+        setStatus("IDLE", "WAKE WORD PAUSED · BATTERY BELOW 20%");
+        return;
+      }
+      if (window.JarvisNativeVoice?.isNative) {
+        try {
+          if (!await window.JarvisNativeVoice.requestMicrophonePermission()) {
+            if (startVersion !== state.wakeStartVersion) return;
+            state.wakeStarting = false;
+            setStatus("IDLE", "WAKE WORD NEEDS MICROPHONE PERMISSION");
+            return;
+          }
+        } catch (error) {
+          if (startVersion !== state.wakeStartVersion) return;
+          state.wakeStarting = false;
+          console.warn("Could not request microphone permission for wake-word mode.", error);
+          setStatus("IDLE", "WAKE WORD UNAVAILABLE · CHECK MICROPHONE");
+          return;
+        }
+      }
+      if (startVersion !== state.wakeStartVersion) return;
+      state.wakeStarting = false;
+      if (!settings.wakeWord || document.visibilityState === "hidden" || state.androidPaused || $("settingsDialog").open) return;
+      state.wakeLoop = true;
+      scheduleWakeSleep();
+      setStatus("LISTENING", "WAKE WORD ACTIVE · SAY HEY JARVIS");
+      while (state.wakeLoop && settings.wakeWord && document.visibilityState !== "hidden" && !state.androidPaused) {
+        if (await wakeBatteryIsLow()) {
+          state.wakeLoop = false;
+          state.wakePausedForBattery = true;
+          if (state.recognition?.wake) await stopListening(true);
+          setStatus("IDLE", "WAKE WORD PAUSED · BATTERY BELOW 20%");
+          break;
+        }
+        const session = { native: window.JarvisNativeVoice?.isNative, wake: true };
+        state.recognition = session;
+        let result;
+        try {
+          result = await window.JarvisNativeVoice.listenWithDevice("auto");
+        } catch (error) {
+          if (!state.wakeLoop) break;
+          console.warn("Wake-word recognition paused after an error.", error);
+          state.wakeLoop = false;
+          setStatus("IDLE", "WAKE WORD UNAVAILABLE · CHECK MICROPHONE");
+          break;
+        } finally {
+          if (state.recognition === session) state.recognition = null;
+        }
+        if (!state.wakeLoop) break;
+        const transcript = result?.text?.trim() || "";
+        if (transcript && /\b(?:hey\s+)?jarvis\b|हे\s*जार्विस|जार्विस/i.test(transcript)) {
+          state.wakeLoop = false;
+          clearTimeout(state.wakeIdleTimer);
+          playWakeChime();
+          const command = transcript.replace(/^(?:hey\s+)?jarvis[\s,:-]*/i, "").replace(/^हे\s*जार्विस[\s,:-]*/i, "").trim();
+          let spokenCommand = command;
+          if (!spokenCommand) {
+            setStatus("LISTENING", "JARVIS IS LISTENING");
+            try {
+              spokenCommand = (await window.JarvisNativeVoice.listenWithDevice("auto")).text?.trim() || "";
+            } catch (error) {
+              console.warn("Could not capture a command after the wake word.", error);
+            }
+          }
+          if (spokenCommand) await askJarvis(spokenCommand);
+          else setStatus("IDLE", "I DIDN'T CATCH THAT · SAY HEY JARVIS AGAIN");
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+      if (!state.wakeLoop && settings.wakeWord && document.visibilityState !== "hidden" && !state.androidPaused &&
+        state.status === "LISTENING") setStatus("IDLE");
+    }
+    function scheduleWakeSleep() {
+      clearTimeout(state.wakeIdleTimer);
+      state.wakeIdleTimer = setTimeout(() => {
+        state.wakeLoop = false;
+        if (state.recognition?.wake) stopListening(true);
+        setStatus("IDLE", "WAKE WORD SLEEPING · TAP TO RESUME");
+      }, 120_000);
+    }
+    function wakeActivity(event) {
+      if (!settings.wakeWord || document.visibilityState === "hidden" || state.androidPaused) return;
+      if (event?.target?.closest?.("#orb")) return;
+      if (state.wakePausedForBattery) return;
+      if (state.wakeLoop) scheduleWakeSleep();
+      if (!state.wakeLoop && state.status === "IDLE") startWakeWord();
+    }
+    function handleBatteryLevelChange() {
+      if (watchedBattery?.level < .2 && settings.wakeWord) {
+        state.wakePausedForBattery = true;
+        stopWakeWord();
+        setStatus("IDLE", "WAKE WORD PAUSED · BATTERY BELOW 20%");
+      } else if (watchedBattery?.level >= .2 && state.wakePausedForBattery && document.visibilityState !== "hidden") {
+        state.wakePausedForBattery = false;
+        startWakeWord();
+      }
+    }
+    async function watchBattery() {
+      if (!navigator.getBattery || watchedBattery || !settings.wakeWord || document.visibilityState === "hidden" || state.androidPaused) return;
+      try {
+        const battery = await navigator.getBattery();
+        if (!settings.wakeWord || document.visibilityState === "hidden" || state.androidPaused || watchedBattery) return;
+        watchedBattery = battery;
+        watchedBattery.addEventListener("levelchange", handleBatteryLevelChange);
+      } catch (error) {
+        console.warn("Could not subscribe to battery status changes.", error);
+      }
+    }
+    function stopWatchingBattery() {
+      if (watchedBattery) watchedBattery.removeEventListener("levelchange", handleBatteryLevelChange);
+      watchedBattery = undefined;
+    }
+    function pauseForBackground() {
+      state.androidPaused = true;
+      state.wakeStartVersion += 1;
+      state.wakeLoop = false;
+      state.wakeStarting = false;
+      clearTimeout(state.wakeIdleTimer);
+      clearTimeout(responseTimer);
+      stopWatchingBattery();
+      state.requestController?.abort();
+      window.JarvisNativeVoice.stopListening().catch(error => console.warn("Could not stop background speech recognition.", error));
+      stopListening(true);
+      stopPlayback();
+      pauseOrb();
+      document.body.classList.add("paused-motion");
+    }
+    function resumeFromBackground() {
+      state.androidPaused = false;
+      if (document.visibilityState === "hidden") return;
+      document.body.classList.remove("paused-motion");
+      refreshOrb();
+      state.wakePausedForBattery = false;
+      if (settings.wakeWord) {
+        watchBattery();
+        startWakeWord();
       }
     }
     async function askJarvis(prompt, detectedLanguage) {
       const question = prompt.trim();
       if (!question || state.status === "THINKING") return;
+      await stopWakeWord();
+      if (handleMemoryCommand(question)) {
+        if (settings.wakeWord && document.visibilityState !== "hidden") startWakeWord();
+        return;
+      }
+      const offlineIntent = parseOfflineIntent(question);
+      if (offlineIntent) {
+        await runOfflineIntent(offlineIntent);
+        if (settings.wakeWord && document.visibilityState !== "hidden") startWakeWord();
+        return;
+      }
       await stopPlayback();
       setStatus("THINKING");
       showResponse("YOU · " + question);
       state.requestController = new AbortController();
       try {
         const messages = [...state.history, { role: "user", content: question }];
-        const data = await window.JarvisNativeVoice.chat(messages, settings.language, settings.mode);
+        const data = await window.JarvisNativeVoice.chat(messages, settings.language, settings.mode, savedFacts, state.requestController.signal);
         const answer = data.reply?.trim();
         if (!answer) throw new Error("JARVIS received no response. Try asking another way.");
         state.history.push({ role: "user", content: question }, { role: "assistant", content: answer });
@@ -622,6 +990,7 @@
         }
       } finally {
         state.requestController = null;
+        if (settings.wakeWord && document.visibilityState !== "hidden") startWakeWord();
       }
     }
     async function stopListening(cancel = false) {
@@ -639,15 +1008,22 @@
           else setStatus("IDLE", "I DIDN'T CATCH THAT · TAP TO TRY AGAIN");
         } catch (error) {
           console.error("Voice recording or transcription failed.", error);
-          showResponse(error.message || "Voice input failed. Check microphone permission and try again.");
-          setStatus("IDLE", "VOICE INPUT FAILED · TRY AGAIN");
+          try {
+            const result = await window.JarvisNativeVoice.listenWithDevice(settings.language);
+            if (result.text?.trim()) await askJarvis(result.text, result.language);
+            else setStatus("IDLE", "I DIDN'T CATCH THAT · TAP TO TRY AGAIN");
+          } catch (fallbackError) {
+            console.warn("On-device voice fallback was unavailable.", fallbackError);
+            showResponse("Voice input is unavailable. Check microphone permission and try again.");
+            setStatus("IDLE", "VOICE INPUT UNAVAILABLE");
+          }
         }
         return;
       }
       if (state.recognition) {
         const recognition = state.recognition;
         state.recognition = null;
-        if (recognition.native) {
+        if (recognition.native || recognition.wake) {
           try {
             await window.JarvisNativeVoice.stopListening();
           } catch (error) {
@@ -729,11 +1105,39 @@
         setStatus("IDLE", "COULD NOT START MICROPHONE");
       }
     }
+    async function runDiagnostics() {
+      const button = $("diagnosticsButton");
+      const status = $("healthStatus");
+      button.disabled = true;
+      status.textContent = "Testing proxy, microphone permission, and Accessibility…";
+      const checks = await Promise.allSettled([
+        window.JarvisNativeVoice.checkProxy(),
+        window.JarvisNativeVoice.checkMicrophonePermission(),
+        window.JarvisNativeVoice.isNative
+          ? window.JarvisDevice.isAccessibilityEnabled()
+          : Promise.resolve({ enabled: false })
+      ]);
+      const proxy = checks[0].status === "fulfilled" ? "connected" : "unreachable";
+      const microphone = checks[1].status === "fulfilled"
+        ? checks[1].value.speechRecognition || checks[1].value.state || "unknown"
+        : "unavailable";
+      const accessibility = checks[2].status === "fulfilled"
+        ? checks[2].value.enabled ? "enabled" : "not enabled"
+        : "unavailable";
+      status.textContent = `Proxy: ${proxy} · Microphone: ${microphone} · Accessibility: ${accessibility}`;
+      button.disabled = false;
+    }
+    $("diagnosticsButton").addEventListener("click", runDiagnostics);
     $("settingsButton").addEventListener("click", () => {
+      stopWakeWord();
       applySettingsToForm();
+      renderMemory();
       $("settingsDialog").showModal();
     });
-    $("closeSettings").addEventListener("click", () => $("settingsDialog").close());
+    $("closeSettings").addEventListener("click", () => {
+      $("settingsDialog").close();
+      if (settings.wakeWord) startWakeWord();
+    });
     $("settingsForm").addEventListener("submit", event => {
       event.preventDefault();
       settings.mode = $("responseMode").value;
@@ -742,11 +1146,20 @@
       settings.pitch = Number($("speechPitch").value);
       settings.autoSpeak = $("autoSpeak").checked;
       settings.reduceMotion = $("reduceMotion").checked;
+      settings.wakeWord = $("wakeWord").checked;
       storeSettings();
       applySettingsToForm();
       refreshOrb();
       $("settingsDialog").close();
       showResponse("JARVIS preferences saved on this device.");
+      state.wakePausedForBattery = false;
+      if (settings.wakeWord) {
+        watchBattery();
+        startWakeWord();
+      } else {
+        stopWakeWord();
+        stopWatchingBattery();
+      }
     });
     $("quickLanguage").addEventListener("change", event => {
       settings.language = event.target.value;
@@ -763,7 +1176,20 @@
       state.history = [];
       showResponse("Conversation memory cleared.");
     });
-    $("orb").addEventListener("click", toggleListening);
+    $("clearSavedMemory").addEventListener("click", () => {
+      savedFacts = [];
+      storeMemory();
+      showResponse("Saved memory cleared.");
+    });
+    $("orb").addEventListener("click", async () => {
+      if (state.wakeLoop) {
+        await stopWakeWord();
+        setStatus("IDLE", "WAKE WORD PAUSED · TAP ORB TO SPEAK");
+        return;
+      }
+      if (state.wakePausedForBattery) state.wakePausedForBattery = false;
+      await toggleListening();
+    });
     $("keyboardButton").addEventListener("click", () => {
       $("commandDialog").showModal();
       $("commandInput").focus();
@@ -779,19 +1205,30 @@
     });
     $("stopButton").addEventListener("click", async () => {
       if (state.requestController) state.requestController.abort();
+      await stopWakeWord();
       await stopListening(true);
       await stopPlayback();
       setStatus("IDLE");
     });
     $("intro").addEventListener("click", event => event.currentTarget.remove());
     window.addEventListener("resize", refreshOrb);
+    document.addEventListener("pointerdown", wakeActivity, { passive: true });
+    document.addEventListener("keydown", wakeActivity);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") pauseForBackground();
+      else resumeFromBackground();
+    });
+    window.addEventListener("jarvis:background", pauseForBackground);
+    window.addEventListener("jarvis:foreground", resumeFromBackground);
     applySettingsToForm();
+    renderMemory();
     refreshOrb();
     $("connectionStatus").textContent = window.JarvisNativeVoice?.proxyUrlConfigured
       ? "Connected · Groq Llama 3.3 · Whisper multilingual"
       : "Proxy not configured · app owner must deploy it before AI chat works";
-    if (!window.JarvisNativeVoice?.proxyUrlConfigured) {
-      setStatus("IDLE", "AI PROXY SETUP REQUIRED");
+    if (settings.wakeWord) {
+      watchBattery();
+      startWakeWord();
     }
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("./sw.js").catch(error => console.warn("Offline cache setup failed.", error));

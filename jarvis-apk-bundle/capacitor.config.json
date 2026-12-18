@@ -1,5 +1,10 @@
 {
   "appId": "com.aether.jarvis",
   "appName": "JARVIS",
-  "webDir": "www"
+  "webDir": "www",
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
 }

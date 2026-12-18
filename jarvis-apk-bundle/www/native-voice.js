@@ -699,53 +699,151 @@
 
   // src/native-voice.js
   init_dist();
-  var proxyUrl = "";
+
+  // src/apiClient.js
+  init_dist();
+  var proxyUrl = "https://adi.adibrazilshrivastava.workers.dev";
   var JarvisDevice = registerPlugin("JarvisDevice");
+  var REQUEST_TIMEOUT_MS = 12e3;
+  var FETCH_RETRIES = 2;
+  function isJsonRequest(options) {
+    return typeof options.body === "string" && (options.headers?.["Content-Type"] || options.headers?.["content-type"] || "").includes("application/json");
+  }
+  async function nativeRequest(path, options) {
+    if (!Capacitor.isNativePlatform() || !isJsonRequest(options)) {
+      throw new Error("Native HTTP is not available for this request.");
+    }
+    const result = await JarvisDevice.nativeHttpPost({
+      url: proxyUrl + path,
+      headers: {
+        "X-App-Client": "com.aether.jarvis",
+        ...options.headers
+      },
+      body: options.body
+    });
+    let data;
+    try {
+      data = JSON.parse(result.body);
+    } catch {
+      throw new Error("The AI proxy returned an invalid response.");
+    }
+    if (result.status < 200 || result.status >= 300) {
+      throw new Error(data.error || `The AI proxy returned HTTP ${result.status}.`);
+    }
+    return data;
+  }
+  async function proxyRequest(path, options = {}) {
+    if (!proxyUrl) throw new Error("The JARVIS proxy is not configured.");
+    if (options.signal?.aborted) throw new DOMException("Request stopped.", "AbortError");
+    let lastError;
+    for (let attempt = 0; attempt <= FETCH_RETRIES; attempt += 1) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(new Error("Request timed out.")), REQUEST_TIMEOUT_MS);
+      const onAbort = () => controller.abort(options.signal.reason);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        const response = await fetch(proxyUrl + path, {
+          ...options,
+          signal: controller.signal,
+          headers: {
+            "X-App-Client": "com.aether.jarvis",
+            ...options.headers
+          }
+        });
+        clearTimeout(timeout);
+        options.signal?.removeEventListener("abort", onAbort);
+        let data;
+        try {
+          data = await response.json();
+        } catch {
+          const error = new Error("The AI proxy returned an invalid response.");
+          error.retryable = false;
+          throw error;
+        }
+        if (!response.ok) {
+          const error = new Error(data.error || `The AI proxy returned HTTP ${response.status}.`);
+          error.retryable = false;
+          throw error;
+        }
+        return data;
+      } catch (error) {
+        clearTimeout(timeout);
+        options.signal?.removeEventListener("abort", onAbort);
+        if (options.signal?.aborted) throw new DOMException("Request stopped.", "AbortError");
+        lastError = error;
+        if (error.retryable === false) throw error;
+        if (attempt < FETCH_RETRIES) continue;
+      }
+    }
+    try {
+      return await nativeRequest(path, options);
+    } catch (nativeError) {
+      if (nativeError.message === "Native HTTP is not available for this request.") {
+        if (lastError?.name === "AbortError" || /failed to fetch|network|timed out/i.test(lastError?.message || "")) {
+          throw new Error("Could not reach JARVIS. Check your internet connection or try an offline device command.");
+        }
+        throw lastError;
+      }
+      if (/failed to fetch|network|timed out/i.test(nativeError.message)) {
+        throw new Error("Could not reach JARVIS. Check your internet connection or try an offline device command.");
+      }
+      throw nativeError;
+    }
+  }
+
+  // src/native-voice.js
+  var proxyUrl2 = "https://adi.adibrazilshrivastava.workers.dev";
+  var JarvisDevice2 = registerPlugin("JarvisDevice");
   var MAX_AUDIO_BYTES = 20 * 1024 * 1024;
   var activeRecorder;
   var activeStream;
   var recordedChunks;
-  async function proxyFetch(path, options) {
-    if (!proxyUrl) {
-      throw new Error("JARVIS AI is not connected yet. The app owner must deploy the Groq proxy and rebuild the APK.");
-    }
-    const response = await fetch(proxyUrl + path, {
-      ...options,
-      headers: {
-        "X-App-Client": "com.aether.jarvis",
-        ...options.headers
-      }
-    });
-    let result;
-    try {
-      result = await response.json();
-    } catch {
-      throw new Error("The AI proxy returned an invalid response.");
-    }
-    if (!response.ok) throw new Error(result.error || `The AI proxy returned HTTP ${response.status}.`);
-    return result;
-  }
+  var activeBrowserRecognition;
+  var recognitionSession = 0;
+  var appPaused = false;
+  window.addEventListener("jarvis:background", () => {
+    appPaused = true;
+  });
+  window.addEventListener("jarvis:foreground", () => {
+    appPaused = false;
+  });
   var nativeVoice = {
     isNative: Capacitor.isNativePlatform(),
-    proxyUrlConfigured: Boolean(proxyUrl),
-    chat(messages, language, mode) {
-      return proxyFetch("/chat", {
+    proxyUrlConfigured: Boolean(proxyUrl2),
+    chat(messages, language, mode, memory, signal) {
+      return proxyRequest("/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages, language, mode })
+        body: JSON.stringify({ messages, language, mode, memory }),
+        signal
+      });
+    },
+    checkProxy() {
+      return proxyRequest("/health", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
       });
     },
     async startRecording() {
       if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
         throw new Error("Audio recording is unavailable on this device.");
       }
-      if (this.isNative) {
-        const permission = await SpeechRecognition2.requestPermissions();
-        if (permission.speechRecognition !== "granted") {
-          throw new Error("Microphone permission was not granted.");
-        }
+      if (appPaused || document.visibilityState === "hidden") {
+        throw new Error("Voice recording requires JARVIS to be in the foreground.");
       }
-      activeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (this.isNative && !await this.requestMicrophonePermission()) {
+        throw new Error("Microphone permission was not granted.");
+      }
+      if (appPaused || document.visibilityState === "hidden") {
+        throw new Error("Voice recording requires JARVIS to be in the foreground.");
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (appPaused || document.visibilityState === "hidden") {
+        stream.getTracks().forEach((track) => track.stop());
+        throw new Error("Voice recording requires JARVIS to be in the foreground.");
+      }
+      activeStream = stream;
       const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((type) => MediaRecorder.isTypeSupported(type));
       activeRecorder = mimeType ? new MediaRecorder(activeStream, { mimeType }) : new MediaRecorder(activeStream);
       recordedChunks = [];
@@ -780,7 +878,7 @@
       const form = new FormData();
       form.set("file", audio, `jarvis-recording.${extension}`);
       form.set("language", language || "auto");
-      const result = await proxyFetch("/transcribe", { method: "POST", body: form });
+      const result = await proxyRequest("/transcribe", { method: "POST", body: form });
       return result;
     },
     async cancelRecording() {
@@ -793,19 +891,53 @@
       stream?.getTracks().forEach((track) => track.stop());
     },
     async listenWithDevice(language) {
+      const session = ++recognitionSession;
+      if (this.isNative) {
+        if (!await this.requestMicrophonePermission()) throw new Error("Microphone permission was not granted.");
+        if (session !== recognitionSession || appPaused || document.visibilityState === "hidden") return { text: "", language: "" };
+        const availability = await SpeechRecognition2.available();
+        if (!availability.available) throw new Error("No Android speech-recognition service is available.");
+        const locales = language === "hi" ? ["hi-IN", "en-IN", "en-US"] : language === "en" ? ["en-IN", "en-US", "hi-IN"] : ["en-IN", "hi-IN", "en-US"];
+        for (const locale of locales) {
+          if (session !== recognitionSession || appPaused || document.visibilityState === "hidden") return { text: "", language: "" };
+          const result = await SpeechRecognition2.start({
+            language: locale,
+            maxResults: 1,
+            partialResults: false,
+            popup: false
+          });
+          if (session !== recognitionSession || appPaused || document.visibilityState === "hidden") return { text: "", language: "" };
+          const text = result.matches?.[0]?.trim() || "";
+          if (text) return { text, language: locale };
+        }
+        return { text: "", language: "" };
+      }
+      return browserSpeechRecognition(
+        language,
+        () => session === recognitionSession && !appPaused && document.visibilityState !== "hidden"
+      );
+    },
+    async requestMicrophonePermission() {
+      if (!this.isNative) return true;
+      const current = await SpeechRecognition2.checkPermissions();
+      if (current.speechRecognition === "granted") return true;
       const permission = await SpeechRecognition2.requestPermissions();
-      if (permission.speechRecognition !== "granted") throw new Error("Microphone permission was not granted.");
-      const availability = await SpeechRecognition2.available();
-      if (!availability.available) throw new Error("No Android speech-recognition service is available.");
-      const result = await SpeechRecognition2.start({
-        language: language === "hi" ? "hi-IN" : "en-IN",
-        maxResults: 1,
-        partialResults: false,
-        popup: false
-      });
-      return { text: result.matches?.[0]?.trim() || "", language: "" };
+      return permission.speechRecognition === "granted";
+    },
+    async checkMicrophonePermission() {
+      if (this.isNative) return SpeechRecognition2.checkPermissions();
+      if (!navigator.permissions?.query) return { state: "unknown" };
+      const permission = await navigator.permissions.query({ name: "microphone" });
+      return { state: permission.state };
     },
     async stopListening() {
+      recognitionSession += 1;
+      if (activeBrowserRecognition) {
+        activeBrowserRecognition.stop();
+        activeBrowserRecognition = void 0;
+        return;
+      }
+      if (!this.isNative) return;
       const { listening } = await SpeechRecognition2.isListening();
       if (listening) await SpeechRecognition2.stop();
     },
@@ -823,8 +955,35 @@
       return TextToSpeech.stop();
     }
   };
+  function browserSpeechRecognition(language, isCurrent) {
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) return Promise.reject(new Error("Speech recognition is unavailable."));
+    const locales = language === "hi" ? ["hi-IN", "en-IN", "en-US"] : language === "en" ? ["en-IN", "en-US", "hi-IN"] : ["en-IN", "hi-IN", "en-US"];
+    return (async () => {
+      for (const locale of locales) {
+        if (!isCurrent()) return { text: "", language: "" };
+        const result = await new Promise((resolve, reject) => {
+          const recognition = new Recognition();
+          activeBrowserRecognition = recognition;
+          recognition.lang = locale;
+          recognition.interimResults = false;
+          recognition.maxAlternatives = 1;
+          recognition.onresult = (event) => resolve({ text: event.results[0]?.[0]?.transcript?.trim() || "", language: locale });
+          recognition.onerror = (event) => reject(new Error(event.error || "Speech recognition failed."));
+          recognition.onend = () => resolve({ text: "", language: "" });
+          recognition.addEventListener("end", () => {
+            if (activeBrowserRecognition === recognition) activeBrowserRecognition = void 0;
+          }, { once: true });
+          recognition.start();
+        });
+        if (!isCurrent()) return { text: "", language: "" };
+        if (result.text) return result;
+      }
+      return { text: "", language: "" };
+    })();
+  }
   window.JarvisNativeVoice = nativeVoice;
-  window.JarvisDevice = JarvisDevice;
+  window.JarvisDevice = JarvisDevice2;
 })();
 /*! Bundled license information:
 
