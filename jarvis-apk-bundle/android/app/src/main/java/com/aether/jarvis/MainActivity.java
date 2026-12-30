@@ -12,6 +12,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(JarvisDevicePlugin.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        applyWakeWordWindowFlags(getIntent());
     }
 
     @Override
@@ -45,6 +46,19 @@ public class MainActivity extends BridgeActivity {
                 android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
                     android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
             );
+        }
+
+        @Override
+        protected void onNewIntent(android.content.Intent intent) {
+            super.onNewIntent(intent);
+            setIntent(intent);
+            applyWakeWordWindowFlags(intent);
+        }
+
+        private void applyWakeWordWindowFlags(android.content.Intent intent) {
+            if (intent != null && intent.getBooleanExtra("wake_word_activation", false)) {
+                showOnLockScreen();
+            }
         }
     }
 }

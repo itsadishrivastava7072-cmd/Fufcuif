@@ -5,6 +5,9 @@ on:
   push:
     branches:
       - main
+  pull_request:
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -39,13 +42,41 @@ jobs:
           npm run build
           npx cap sync android
 
-      - name: Build debug APK
+      - name: Prepare release signing key
         working-directory: jarvis-apk-bundle/android
-        run: ./gradlew assembleDebug
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/jarvis-release.jks"
+          else
+            echo "::warning::Release signing secrets are incomplete; generating a one-run fallback keystore. Configure all four secrets to preserve the signing identity between builds."
+            KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+            KEY_ALIAS=jarvis-release
+            KEY_PASSWORD="$KEYSTORE_PASSWORD"
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/jarvis-release.jks" \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASSWORD" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=JARVIS, OU=Android, O=Aether, L=Unknown, ST=Unknown, C=IN"
+          fi
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/jarvis-release.jks" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        working-directory: jarvis-apk-bundle/android
+        run: ./gradlew assembleRelease
 
       - name: Copy APK
         working-directory: jarvis-apk-bundle
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk JARVIS.apk
+        run: cp android/app/build/outputs/apk/release/app-release.apk JARVIS.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
