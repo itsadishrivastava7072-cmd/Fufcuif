@@ -45,7 +45,9 @@ import java.util.stream.Collectors;
     name = "JarvisDevice",
     permissions = {
         @Permission(alias = "camera", strings = { Manifest.permission.CAMERA }),
-        @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS })
+        @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS }),
+        @Permission(alias = "phone_state", strings = { Manifest.permission.READ_PHONE_STATE }),
+        @Permission(alias = "microphone", strings = { Manifest.permission.RECORD_AUDIO })
     }
 )
 public class JarvisDevicePlugin extends Plugin {
@@ -61,7 +63,113 @@ public class JarvisDevicePlugin extends Plugin {
         packages.put("spotify", "com.spotify.music");
         packages.put("maps", "com.google.android.apps.maps");
         packages.put("calculator", "com.google.android.calculator");
+        packages.put("youtube_studio", "com.google.android.apps.youtube.creator");
         return packages;
+    }
+
+    @PluginMethod
+    public void setCallGuard(PluginCall call) {
+        Boolean enabled = call.getBoolean("enabled");
+        if (enabled == null) {
+            call.reject("Call Guard enabled must be true or false.");
+            return;
+        }
+        if (enabled && getPermissionState("phone_state") != com.getcapacitor.PermissionState.GRANTED) {
+            requestPermissionForAlias("phone_state", call, "callGuardPhonePermissionResult");
+            return;
+        }
+        saveCallGuard(call, enabled);
+    }
+
+    @PermissionCallback
+    private void callGuardPhonePermissionResult(PluginCall call) {
+        Boolean enabled = call.getBoolean("enabled");
+        if (getPermissionState("phone_state") != com.getcapacitor.PermissionState.GRANTED) {
+            call.reject("Phone state permission is required for Call Guard.");
+            return;
+        }
+        saveCallGuard(call, Boolean.TRUE.equals(enabled));
+    }
+
+    private void saveCallGuard(PluginCall call, boolean enabled) {
+        if (enabled && getPermissionState("contacts") != com.getcapacitor.PermissionState.GRANTED) {
+            requestPermissionForAlias("contacts", call, "callGuardContactsPermissionResult");
+            return;
+        }
+        persistCallGuard(call, enabled);
+    }
+
+    @PermissionCallback
+    private void callGuardContactsPermissionResult(PluginCall call) {
+        persistCallGuard(call, Boolean.TRUE.equals(call.getBoolean("enabled")));
+    }
+
+    private void persistCallGuard(PluginCall call, boolean enabled) {
+        String reply = call.getString("reply", "Hi, I am currently away/busy. JARVIS assistant here — I will call you back shortly!");
+        if (reply.length() > 500) {
+            call.reject("Call Guard reply must be 500 characters or fewer.");
+            return;
+        }
+        getContext().getSharedPreferences("jarvis_call_guard", android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean("enabled", enabled).putString("reply", reply).apply();
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void startWakeWordService(PluginCall call) {
+        if (getPermissionState("microphone") != com.getcapacitor.PermissionState.GRANTED) {
+            requestPermissionForAlias("microphone", call, "wakeWordMicrophonePermissionResult");
+            return;
+        }
+        startWakeWordServiceAfterPermission(call);
+    }
+
+    @PluginMethod
+    public void prepareWakeWordService(PluginCall call) {
+        if (getPermissionState("microphone") == com.getcapacitor.PermissionState.GRANTED) {
+            call.resolve();
+            return;
+        }
+        requestPermissionForAlias("microphone", call, "prepareWakeWordPermissionResult");
+    }
+
+    @PermissionCallback
+    private void prepareWakeWordPermissionResult(PluginCall call) {
+        if (getPermissionState("microphone") == com.getcapacitor.PermissionState.GRANTED) {
+            call.resolve();
+        } else {
+            call.reject("Microphone permission is required for screen-off wake word.");
+        }
+    }
+
+    @PermissionCallback
+    private void wakeWordMicrophonePermissionResult(PluginCall call) {
+        if (getPermissionState("microphone") != com.getcapacitor.PermissionState.GRANTED) {
+            call.reject("Microphone permission is required for screen-off wake word.");
+            return;
+        }
+        startWakeWordServiceAfterPermission(call);
+    }
+
+    private void startWakeWordServiceAfterPermission(PluginCall call) {
+        try {
+            Intent service = new Intent(getContext(), JarvisWakeWordService.class);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) getContext().startForegroundService(service);
+            else getContext().startService(service);
+            call.resolve();
+        } catch (Exception error) {
+            call.reject("Could not start the foreground wake-word service.", error);
+        }
+    }
+
+    @PluginMethod
+    public void stopWakeWordService(PluginCall call) {
+        try {
+            getContext().stopService(new Intent(getContext(), JarvisWakeWordService.class));
+            call.resolve();
+        } catch (Exception error) {
+            call.reject("Could not stop the wake-word service.", error);
+        }
     }
 
     @PluginMethod
@@ -301,6 +409,89 @@ public class JarvisDevicePlugin extends Plugin {
             android.util.Log.e("JarvisDevice", "Could not look up contact.", error);
         }
         return null;
+    }
+
+    @PluginMethod
+    public void openYouTubeStudio(PluginCall call) {
+        String section = call.getString("section", "content").toLowerCase(Locale.ROOT);
+        String path;
+        switch (section) {
+            case "analytics": path = "/analytics"; break;
+            case "comments": path = "/comments"; break;
+            case "content": path = "/videos"; break;
+            default:
+                call.reject("YouTube Studio section must be analytics, comments, or content.");
+                return;
+        }
+        Uri destination = Uri.parse("https://studio.youtube.com" + path);
+        Intent intent = new Intent(Intent.ACTION_VIEW, destination)
+            .setPackage(APP_PACKAGES.get("youtube_studio"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            if (intent.resolveActivity(getContext().getPackageManager()) == null) {
+                intent.setPackage(null);
+            }
+            getActivity().startActivity(intent);
+            call.resolve();
+        } catch (Exception error) {
+            call.reject("Could not open YouTube Studio or its web dashboard.", error);
+        }
+    }
+
+    @PluginMethod
+    public void setMediaVolume(PluginCall call) {
+        Integer percent = call.getInt("percent");
+        if (percent == null || percent < 0 || percent > 100) {
+            call.reject("Media volume must be between 0 and 100.");
+            return;
+        }
+        AudioManager audio = (AudioManager) getContext().getSystemService(AudioManager.class);
+        if (audio == null) {
+            call.reject("Android audio service is unavailable.");
+            return;
+        }
+        int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(max * percent / 100f), 0);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void launchGamingMode(PluginCall call) {
+        String gameName = call.getString("gameName", "freefire").toLowerCase(Locale.ROOT);
+        String packageName;
+        if ("freefiremax".equals(gameName) || "free fire max".equals(gameName)) {
+            packageName = "com.dts.freefiremax";
+        } else if ("freefire".equals(gameName) || "free fire".equals(gameName)) {
+            packageName = "com.dts.freefireth";
+        } else {
+            call.reject("Gaming Mode currently supports Free Fire and Free Fire MAX.");
+            return;
+        }
+        AudioManager audio = (AudioManager) getContext().getSystemService(AudioManager.class);
+        if (audio != null) {
+            int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(max * .9f), 0);
+        }
+        NotificationManager notifications = (NotificationManager) getContext().getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && notifications != null &&
+            notifications.isNotificationPolicyAccessGranted()) {
+            notifications.setInterruptionFilter(NotificationManager.INTERRUPTION_FILTER_PRIORITY);
+        }
+        Intent launch = getContext().getPackageManager().getLaunchIntentForPackage(packageName);
+        if (launch == null) {
+            call.reject("The selected Free Fire edition is not installed.");
+            return;
+        }
+        try {
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getActivity().startActivity(launch);
+            call.resolve(new JSObject()
+                .put("volumePercent", 90)
+                .put("doNotDisturbEnabled", Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                    notifications != null && notifications.isNotificationPolicyAccessGranted()));
+        } catch (Exception error) {
+            call.reject("Could not launch the selected Free Fire edition.", error);
+        }
     }
 
     @PluginMethod

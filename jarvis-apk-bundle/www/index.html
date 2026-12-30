@@ -146,14 +146,13 @@
       border-radius: 50%;
       background: #d7f8ff;
       box-shadow: 0 0 12px 4px rgba(65,217,255,.8), 0 0 48px 18px rgba(65,217,255,.38), 0 0 100px 36px rgba(23,133,190,.18);
-      transition: transform .35s ease, box-shadow .35s ease;
+      transform: scale(var(--core-scale, 1));
+      transition: transform .12s ease, box-shadow .35s ease;
     }
     body[data-status="LISTENING"] .orb-core {
-      transform: scale(1.35);
       box-shadow: 0 0 16px 6px rgba(102,255,194,.9), 0 0 65px 24px rgba(52,211,153,.48), 0 0 120px 38px rgba(23,133,190,.2);
     }
     body[data-status="THINKING"] .orb-core { animation: thinking 1s ease-in-out infinite alternate; }
-    body[data-status="SPEAKING"] .orb-core { animation: speaking .55s ease-in-out infinite alternate; }
     @keyframes thinking { to { transform: scale(.78); opacity: .7; } }
     @keyframes speaking { to { transform: scale(1.28); } }
     .status-line {
@@ -207,7 +206,7 @@
     .settings-section { display: grid; gap: 11px; padding-top: 14px; border-top: 1px solid var(--line); }
     .hint { margin: -4px 0 0; color: var(--muted); font-size: .72rem; line-height: 1.5; }
     label { display: grid; gap: 6px; color: #aec2cf; font: .64rem var(--mono); letter-spacing: .06em; }
-    input[type="text"], input[type="password"], select {
+    input[type="text"], input[type="password"], select, textarea {
       width: 100%;
       min-height: 42px;
       padding: 10px 12px;
@@ -217,6 +216,7 @@
       outline: none;
       background: rgba(2,8,14,.82);
     }
+    textarea { min-height: 76px; resize: vertical; }
     input:focus, select:focus { border-color: var(--cyan); }
     .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .range-row { display: flex; align-items: center; gap: 10px; }
@@ -355,8 +355,10 @@
         <label>DEVICE VOICE PITCH <span class="range-row"><input id="speechPitch" type="range" min="0.7" max="1.3" step="0.05"><output class="range-value" id="speechPitchValue">1.0×</output></span></label>
         <label class="toggle-row" for="autoSpeak">Speak answers automatically<input id="autoSpeak" type="checkbox"></label>
         <label class="toggle-row" for="reduceMotion">Reduce orb motion<input id="reduceMotion" type="checkbox"></label>
-        <label class="toggle-row" for="wakeWord">Wake Word Mode (Hey JARVIS)<input id="wakeWord" type="checkbox"></label>
-        <p class="hint">Wake listening runs only while JARVIS is open. It sleeps after 2 minutes idle or below 20% battery.</p>
+        <label class="toggle-row" for="wakeWord">Screen-off Wake Word (Hello JARVIS)<input id="wakeWord" type="checkbox"></label>
+        <p class="hint">Optional foreground microphone service with a visible notification. It stops below 20% battery. Enable only when you want screen-off voice activation.</p>
+        <label class="toggle-row" for="callGuard">Call Guard Mode<input id="callGuard" type="checkbox"></label>
+        <label>CALL REPLY DRAFT<textarea id="callReply" maxlength="500">Hi, I am currently away/busy. JARVIS assistant here — I will call you back shortly!</textarea></label>
       </section>
       <section class="settings-section">
         <h2 class="section-title">SYSTEM HEALTH &amp; AUTO-REPAIR</h2>
@@ -368,6 +370,11 @@
         <p class="hint">Remembered facts stay on this device and are sent with your chat prompts.</p>
         <ul class="memory-list" id="memoryList"></ul>
         <button class="text-button" id="clearSavedMemory" type="button">DELETE SAVED FACTS</button>
+      </section>
+      <section class="settings-section">
+        <h2 class="section-title">CUSTOM VOICE SKILLS</h2>
+        <p class="hint">Teach a command by voice, then test or remove its saved actions.</p>
+        <ul class="memory-list" id="skillList"></ul>
       </section>
       <div class="dialog-actions">
         <button class="text-button" id="clearMemory" type="button">CLEAR CHAT MEMORY</button>
@@ -390,12 +397,16 @@
       pitch: 1,
       autoSpeak: true,
       reduceMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
-      wakeWord: false
+      wakeWord: false,
+      callGuard: false,
+      callReply: "Hi, I am currently away/busy. JARVIS assistant here — I will call you back shortly!"
     };
     const STORAGE_KEY = "jarvis_settings_v3";
     const MEMORY_KEY = "jarvis_memory";
+    const SKILLS_KEY = "jarvis_custom_skills";
     let savedSettings = {};
     let savedFacts = [];
+    let customSkills = [];
     try {
       savedSettings = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
     }
@@ -404,12 +415,18 @@
       const memory = JSON.parse(localStorage.getItem(MEMORY_KEY) || "[]");
       if (Array.isArray(memory)) savedFacts = memory.filter(fact => typeof fact === "string").slice(0, 50);
     } catch (error) { console.warn("Could not read saved JARVIS memory.", error); }
+    try {
+      const skills = JSON.parse(localStorage.getItem(SKILLS_KEY) || "[]");
+      if (Array.isArray(skills)) customSkills = skills.filter(skill =>
+        skill && typeof skill.trigger === "string" && Array.isArray(skill.actions) && skill.actions.length > 0
+      ).slice(0, 30);
+    } catch (error) { console.warn("Could not read saved JARVIS skills.", error); }
     const settings = { ...DEFAULTS, ...savedSettings };
     if (!["auto", "en", "hi"].includes(settings.language)) settings.language = DEFAULTS.language;
     localStorage.removeItem("jarvis_gemini_key");
     localStorage.removeItem("jarvis_eleven_key");
     localStorage.removeItem("jarvis_settings_v2");
-    const state = { status: "IDLE", history: [], recognition: null, recording: false, audio: null, requestController: null, wakeLoop: false, wakeStarting: false, wakeStartVersion: 0, wakeIdleTimer: null, wakePausedForBattery: false, androidPaused: false };
+    const state = { status: "IDLE", history: [], recognition: null, recording: false, audio: null, requestController: null, wakeLoop: false, wakeStarting: false, wakeStartVersion: 0, wakeIdleTimer: null, wakePausedForBattery: false, androidPaused: false, nativeWakeWordRunning: false };
     const $ = id => document.getElementById(id);
     const canvas = $("visualizer");
     const ctx = canvas.getContext("2d");
@@ -431,6 +448,10 @@
       };
       $("statusLine").textContent = message || captions[status] || status;
       $("footerHint").textContent = status === "IDLE" ? "TAP THE ORB TO CONNECT" : "JARVIS // " + status;
+      if (status !== "LISTENING" && status !== "SPEAKING") {
+        document.body.style.setProperty("--core-scale", "1");
+      }
+      refreshOrb();
     }
     function storeMemory() {
       localStorage.setItem(MEMORY_KEY, JSON.stringify(savedFacts));
@@ -460,6 +481,40 @@
         list.append(empty);
       }
     }
+    function storeSkills() {
+      localStorage.setItem(SKILLS_KEY, JSON.stringify(customSkills));
+      renderSkills();
+    }
+    function renderSkills() {
+      const list = $("skillList");
+      if (!list) return;
+      list.replaceChildren();
+      for (const [index, skill] of customSkills.entries()) {
+        const item = document.createElement("li");
+        const title = document.createElement("span");
+        title.textContent = `${skill.trigger} · ${skill.actions.length} action(s)`;
+        const controls = document.createElement("span");
+        const test = document.createElement("button");
+        test.type = "button";
+        test.textContent = "TEST";
+        test.addEventListener("click", () => runCustomSkill(skill));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = "DELETE";
+        remove.addEventListener("click", () => {
+          customSkills.splice(index, 1);
+          storeSkills();
+        });
+        controls.append(test, remove);
+        item.append(title, controls);
+        list.append(item);
+      }
+      if (!customSkills.length) {
+        const empty = document.createElement("li");
+        empty.textContent = "No custom skills yet.";
+        list.append(empty);
+      }
+    }
     function showResponse(text) {
       $("responseLine").textContent = text;
       $("responseLine").scrollTop = 0;
@@ -482,6 +537,8 @@
       $("autoSpeak").checked = settings.autoSpeak;
       $("reduceMotion").checked = settings.reduceMotion;
       $("wakeWord").checked = settings.wakeWord;
+      $("callGuard").checked = settings.callGuard;
+      $("callReply").value = settings.callReply;
       document.body.classList.toggle("reduce-motion", settings.reduceMotion);
     }
     function resizeCanvas() {
@@ -507,7 +564,16 @@
       const cy = height / 2;
       const radius = Math.min(width, height) * .32;
       ctx.clearRect(0, 0, width, height);
-      const energy = state.status === "LISTENING" ? 13 : state.status === "SPEAKING" ? 10 : state.status === "THINKING" ? 8 : 4;
+      const activeVoice = state.status === "LISTENING" || state.status === "SPEAKING";
+      const measured = state.status === "LISTENING"
+        ? window.JarvisNativeVoice?.readOrbAmplitude?.() || 0
+        : 0;
+      const simulated = state.status === "SPEAKING"
+        ? .22 + Math.abs(Math.sin(phase * 2.8)) * .42 + Math.abs(Math.sin(phase * 5.1)) * .16
+        : state.status === "LISTENING" ? .13 + Math.abs(Math.sin(phase * 1.7)) * .14 : 0;
+      const amplitude = state.status === "LISTENING" && measured > .025 ? Math.min(1, measured * 2.4) : simulated;
+      const energy = state.status === "LISTENING" ? 7 + amplitude * 26 : state.status === "SPEAKING" ? 6 + amplitude * 20 : state.status === "THINKING" ? 8 : 4;
+      document.body.style.setProperty("--core-scale", activeVoice ? (1 + amplitude * .45).toFixed(3) : "1");
       const halo = ctx.createRadialGradient(cx, cy, radius * .2, cx, cy, radius * 1.65);
       halo.addColorStop(0, "rgba(40,190,240,.12)");
       halo.addColorStop(.55, "rgba(20,120,190,.055)");
@@ -516,11 +582,16 @@
       ctx.fillRect(0, 0, width, height);
       for (let ring = 0; ring < 4; ring++) {
         ctx.beginPath();
-        ctx.strokeStyle = `rgba(80,220,255,${.48 - ring * .085})`;
+        const speaking = state.status === "SPEAKING";
+        ctx.strokeStyle = speaking
+          ? `rgba(90,${190 + ring * 10},255,${.5 - ring * .08})`
+          : `rgba(80,220,255,${.48 - ring * .085})`;
         ctx.lineWidth = ring === 0 ? 1.4 : .8;
         for (let i = 0; i <= 240; i++) {
           const angle = i / 240 * Math.PI * 2;
-          const wobble = Math.sin(angle * (3 + ring) + phase + ring * 1.4) * energy +
+          const voiceWave = activeVoice ? Math.sin(angle * (5 + ring) + phase * (speaking ? 2.6 : 1.1) + ring * 1.4) * energy : 0;
+          const wobble = voiceWave +
+            Math.sin(angle * (3 + ring) + phase + ring * 1.4) * (activeVoice ? energy * .28 : energy) +
             Math.cos(angle * (7 + ring) - phase * 1.3) * 2.1;
           const r = radius + ring * 10 + wobble;
           const x = cx + Math.cos(angle) * r;
@@ -534,7 +605,7 @@
       }
       ctx.shadowBlur = 0;
       if (!settings.reduceMotion) {
-        phase += .012;
+        phase += state.status === "SPEAKING" ? .035 : .012;
         animationFrame = requestAnimationFrame(drawOrb);
       } else {
         animationRunning = false;
@@ -544,7 +615,10 @@
     function refreshOrb() {
       resizeCanvas();
       if (document.visibilityState === "hidden") return;
-      if (settings.reduceMotion) drawOrb();
+      if (settings.reduceMotion) {
+        pauseOrb();
+        drawOrb();
+      }
       else if (!animationRunning) {
         animationRunning = true;
         animationFrame = requestAnimationFrame(drawOrb);
@@ -662,9 +736,59 @@
           return device.getDeviceStatus();
         case "set_ringer_mode":
           return device.setRingerMode({ mode: action.mode });
+        case "open_youtube_studio":
+          return device.openYouTubeStudio({ section: action.section || "content" });
+        case "gaming_mode":
+          return device.launchGamingMode({ gameName: action.gameName });
+        case "set_volume":
+          return device.setMediaVolume({ percent: action.percent });
+        case "speak_text":
+          return speakOnDevice(action.text, settings.language);
+        case "web_search": {
+          const result = await window.JarvisNativeVoice.chat(
+            [{ role: "user", content: "Search the web for: " + action.query }],
+            settings.language, settings.mode, savedFacts
+          );
+          return result.reply;
+        }
+        case "set_call_guard":
+          settings.callGuard = action.enabled;
+          settings.callReply = action.reply || settings.callReply;
+          storeSettings();
+          return device.setCallGuard({ enabled: settings.callGuard, reply: settings.callReply });
+        case "create_custom_skill":
+          if (customSkills.length >= 30) throw new Error("Delete an existing custom skill before adding another.");
+          customSkills = customSkills.filter(skill => skill.trigger.toLowerCase() !== action.trigger.toLowerCase());
+          customSkills.unshift({ trigger: action.trigger, actions: action.actions });
+          customSkills = customSkills.slice(0, 30);
+          storeSkills();
+          return;
         default:
           throw new Error("That device action is not supported.");
       }
+    }
+    async function runCustomSkill(skill) {
+      const safeTypes = new Set(["open_app", "open_youtube_studio", "set_volume", "set_ringer_mode", "toggle_flashlight", "gaming_mode", "speak_text", "web_search"]);
+      try {
+        let searchResult = "";
+        for (const action of skill.actions) {
+          if (!safeTypes.has(action.type)) throw new Error("This saved skill contains an unsupported action.");
+          const result = await executeDeviceAction(action);
+          if (action.type === "web_search" && typeof result === "string") searchResult = result;
+        }
+        showResponse(searchResult || `Completed custom skill: ${skill.trigger}`);
+        setStatus("IDLE");
+      } catch (error) {
+        showResponse(error.message || "The custom skill could not be completed.");
+        setStatus("IDLE", "CUSTOM SKILL FAILED");
+      }
+    }
+    function findCustomSkill(question) {
+      const normalized = question.toLocaleLowerCase().replace(/[.!?।,]/g, " ").trim();
+      return customSkills.find(skill => {
+        const trigger = skill.trigger.toLocaleLowerCase().trim();
+        return normalized === trigger || normalized.startsWith(trigger + " ");
+      });
     }
     function handleMemoryCommand(question) {
       const remember = question.match(/^(?:jarvis[:,]?\s*)?(?:please\s+)?remember(?:\s+that)?\s+(.+)$/i) ||
@@ -694,6 +818,23 @@
     }
     function parseOfflineIntent(question) {
       const text = question.trim().toLowerCase().replace(/[.!?।]+$/g, "");
+      if (/\b(?:enable|turn on|activate)\s+call guard\b|call sambhal lena|कॉल संभाल लेना/i.test(text)) {
+        return { type: "set_call_guard", enabled: true, reply: settings.callReply };
+      }
+      if (/\b(?:disable|turn off)\s+call guard\b/i.test(text)) {
+        return { type: "set_call_guard", enabled: false, reply: settings.callReply };
+      }
+      if (/\b(?:open|launch)\s+(?:youtube\s+)?studio\b/i.test(text) || /यूट्यूब स्टूडियो/.test(text)) {
+        const section = /\banalytics\b|एनालिटिक्स/.test(text) ? "analytics" :
+          /\bcomments\b|कमेंट/.test(text) ? "comments" : "content";
+        return { type: "open_youtube_studio", section };
+      }
+      if (/\b(?:gaming mode|game mode|free fire)\b/i.test(text)) {
+        return { type: "gaming_mode", gameName: /\bmax\b/.test(text) ? "freefiremax" : "freefire" };
+      }
+      const volume = text.match(/\b(?:set\s+)?(?:media\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?/);
+      if (volume) return { type: "set_volume", percent: Math.min(100, Number(volume[1])) };
+      if (/\b(?:volume full|full volume|volume up full)\b/.test(text)) return { type: "set_volume", percent: 100 };
       const open = text.match(/^(?:jarvis[:,]?\s*)?(?:please\s+)?(?:open|launch|start|khol(?:o)?|chalao|खोलो)\s+(.+)$/i);
       if (open) {
         const target = open[1].trim();
@@ -795,6 +936,7 @@
       if (state.recognition?.wake) await stopListening(true);
     }
     async function startWakeWord() {
+      if (window.JarvisNativeVoice?.isNative) return;
       if (!settings.wakeWord || document.visibilityState === "hidden" || state.androidPaused || state.wakeLoop || state.wakeStarting ||
         $("settingsDialog").open || state.wakePausedForBattery) return;
       const startVersion = ++state.wakeStartVersion;
@@ -901,6 +1043,7 @@
       }
     }
     async function watchBattery() {
+      if (window.JarvisNativeVoice?.isNative) return;
       if (!navigator.getBattery || watchedBattery || !settings.wakeWord || document.visibilityState === "hidden" || state.androidPaused) return;
       try {
         const battery = await navigator.getBattery();
@@ -929,10 +1072,21 @@
       stopPlayback();
       pauseOrb();
       document.body.classList.add("paused-motion");
+      if (settings.wakeWord && window.JarvisNativeVoice?.isNative && !state.nativeWakeWordRunning) {
+        state.nativeWakeWordRunning = true;
+        window.JarvisDevice.startWakeWordService().catch(error => {
+          state.nativeWakeWordRunning = false;
+          console.warn("Could not start the screen-off wake-word service.", error);
+        });
+      }
     }
     function resumeFromBackground() {
       state.androidPaused = false;
       if (document.visibilityState === "hidden") return;
+      if (state.nativeWakeWordRunning) {
+        state.nativeWakeWordRunning = false;
+        window.JarvisDevice.stopWakeWordService().catch(error => console.warn("Could not stop the screen-off wake-word service.", error));
+      }
       document.body.classList.remove("paused-motion");
       refreshOrb();
       state.wakePausedForBattery = false;
@@ -945,6 +1099,11 @@
       const question = prompt.trim();
       if (!question || state.status === "THINKING") return;
       await stopWakeWord();
+      const customSkill = findCustomSkill(question);
+      if (customSkill) {
+        await runCustomSkill(customSkill);
+        return;
+      }
       if (handleMemoryCommand(question)) {
         if (settings.wakeWord && document.visibilityState !== "hidden") startWakeWord();
         return;
@@ -1132,13 +1291,14 @@
       stopWakeWord();
       applySettingsToForm();
       renderMemory();
+      renderSkills();
       $("settingsDialog").showModal();
     });
     $("closeSettings").addEventListener("click", () => {
       $("settingsDialog").close();
       if (settings.wakeWord) startWakeWord();
     });
-    $("settingsForm").addEventListener("submit", event => {
+    $("settingsForm").addEventListener("submit", async event => {
       event.preventDefault();
       settings.mode = $("responseMode").value;
       settings.language = $("speechLanguage").value;
@@ -1147,17 +1307,32 @@
       settings.autoSpeak = $("autoSpeak").checked;
       settings.reduceMotion = $("reduceMotion").checked;
       settings.wakeWord = $("wakeWord").checked;
+      settings.callGuard = $("callGuard").checked;
+      settings.callReply = $("callReply").value.trim() || DEFAULTS.callReply;
       storeSettings();
+      if (window.JarvisNativeVoice?.isNative) {
+        try {
+          await window.JarvisDevice.setCallGuard({ enabled: settings.callGuard, reply: settings.callReply });
+          if (settings.wakeWord) await window.JarvisDevice.prepareWakeWordService();
+          else {
+            state.nativeWakeWordRunning = false;
+            await window.JarvisDevice.stopWakeWordService();
+          }
+        } catch (error) {
+          showResponse(error.message || "Could not apply Android call or wake-word settings.");
+          setStatus("IDLE", "ANDROID SETTING FAILED");
+        }
+      }
       applySettingsToForm();
       refreshOrb();
       $("settingsDialog").close();
       showResponse("JARVIS preferences saved on this device.");
       state.wakePausedForBattery = false;
-      if (settings.wakeWord) {
+      if (settings.wakeWord && !window.JarvisNativeVoice?.isNative) {
         watchBattery();
         startWakeWord();
       } else {
-        stopWakeWord();
+        if (!settings.wakeWord) stopWakeWord();
         stopWatchingBattery();
       }
     });
@@ -1222,11 +1397,12 @@
     window.addEventListener("jarvis:foreground", resumeFromBackground);
     applySettingsToForm();
     renderMemory();
+    renderSkills();
     refreshOrb();
     $("connectionStatus").textContent = window.JarvisNativeVoice?.proxyUrlConfigured
       ? "Connected · Groq Llama 3.3 · Whisper multilingual"
       : "Proxy not configured · app owner must deploy it before AI chat works";
-    if (settings.wakeWord) {
+    if (settings.wakeWord && !window.JarvisNativeVoice?.isNative) {
       watchBattery();
       startWakeWord();
     }

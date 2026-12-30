@@ -4,11 +4,13 @@ This folder contains the orb-first **JARVIS** app and its Capacitor Android wrap
 
 The app uses Groq Llama chat and Whisper multilingual transcription through a serverless proxy. Users do not enter or ship any API key. The app defaults to `https://adi.adibrazilshrivastava.workers.dev`; set `VITE_JARVIS_PROXY_URL` when building to use a different deployment, and configure the Groq key as a hosting-provider secret; see [`proxy/README.md`](proxy/README.md). Until the proxy is deployed and configured, AI chat cannot connect. Proxy headers and CORS are not authentication; read the proxy security notes before sharing a public build.
 
-Voice input supports English and Hindi/Hinglish with native speech-recognition fallback. Android uses native microphone capture and TTS. Wake-word listening is off by default, foreground-only, and automatically sleeps when idle or on low battery. Device actions include opening supported apps, calls and WhatsApp via Android intents, alarms, flashlight, ringer mode, Android settings, wake-screen/keyguard prompt, and optional explicitly enabled Accessibility-service Home/Back. JARVIS never bypasses device authentication. The app builds a **debug APK**; it is not a Play Store-signed release.
+Voice input supports English and Hindi/Hinglish with native speech-recognition fallback. Android uses native microphone capture and TTS. The optional screen-off “Hello JARVIS” wake-word service is off by default, foreground-notified, and stops below 20% battery. Call Guard is opt-in; its SMS and WhatsApp actions open editable drafts and never send messages in the background. Device actions include opening supported apps, YouTube Studio, Free Fire Gaming Mode (no game-touch automation), calls and WhatsApp via Android intents, alarms, flashlight, ringer mode, Android settings, wake-screen/keyguard prompt, and optional explicitly enabled Accessibility-service Home/Back. JARVIS never bypasses device authentication.
 
 ## Build on GitHub
 
-Push to `main` or run **Actions → Build JARVIS APK → Run workflow**. The workflow uploads the debug APK as the `JARVIS` artifact and copies it to `JARVIS.apk`.
+Push to `main` or run **Actions → Build Android APK → Run workflow**. The workflow builds a signed release APK, uploads it as the `JARVIS` artifact, and copies it to `JARVIS.apk`.
+
+For a stable release signing identity, configure repository Actions secrets `KEYSTORE_BASE64` (base64-encoded JKS/PKCS12 keystore), `KEYSTORE_PASSWORD`, `KEY_ALIAS`, and `KEY_PASSWORD`. If those are missing, CI creates a one-run fallback keystore so the release build remains signed; that fallback key is not persistent and cannot sign future updates. Do not publish or commit a private keystore.
 
 ## Build locally
 
@@ -19,10 +21,14 @@ npm ci
 npm run build
 npx cap sync android
 cd android
-./gradlew assembleDebug
+export KEYSTORE_FILE=/path/to/jarvis-release.jks
+export KEYSTORE_PASSWORD=...
+export KEY_ALIAS=...
+export KEY_PASSWORD=...
+./gradlew assembleRelease
 ```
 
-The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`.
+The APK is written to `android/app/build/outputs/apk/release/app-release.apk`.
 
 ## Configure the assistant
 

@@ -8,6 +8,9 @@ const JarvisDevice = registerPlugin("JarvisDevice");
 const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
 let activeRecorder;
 let activeStream;
+let meterContext;
+let meterAnalyser;
+let meterSamples;
 let recordedChunks;
 let activeBrowserRecognition;
 let recognitionSession = 0;
@@ -56,6 +59,18 @@ const nativeVoice = {
       throw new Error("Voice recording requires JARVIS to be in the foreground.");
     }
     activeStream = stream;
+    try {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (AudioContext) {
+        meterContext = new AudioContext();
+        meterAnalyser = meterContext.createAnalyser();
+        meterAnalyser.fftSize = 256;
+        meterSamples = new Uint8Array(meterAnalyser.frequencyBinCount);
+        meterContext.createMediaStreamSource(stream).connect(meterAnalyser);
+      }
+    } catch (error) {
+      console.warn("Live orb audio metering is unavailable.", error);
+    }
     const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
       .find(type => MediaRecorder.isTypeSupported(type));
     activeRecorder = mimeType ? new MediaRecorder(activeStream, { mimeType }) : new MediaRecorder(activeStream);
@@ -85,6 +100,7 @@ const nativeVoice = {
       });
     } finally {
       stream.getTracks().forEach(track => track.stop());
+      await this.stopOrbMeter();
     }
     if (!audio.size) throw new Error("No audio was captured. Please try again.");
     if (audio.size > MAX_AUDIO_BYTES) throw new Error("That recording is larger than 20 MB. Please try a shorter voice message.");
@@ -104,6 +120,23 @@ const nativeVoice = {
     recordedChunks = undefined;
     if (recorder && recorder.state !== "inactive") recorder.stop();
     stream?.getTracks().forEach(track => track.stop());
+    await this.stopOrbMeter();
+  },
+
+  readOrbAmplitude() {
+    if (!meterAnalyser || !meterSamples) return 0;
+    meterAnalyser.getByteFrequencyData(meterSamples);
+    let total = 0;
+    for (const sample of meterSamples) total += sample;
+    return total / (meterSamples.length * 255);
+  },
+
+  async stopOrbMeter() {
+    const context = meterContext;
+    meterContext = undefined;
+    meterAnalyser = undefined;
+    meterSamples = undefined;
+    if (context && context.state !== "closed") await context.close();
   },
 
   async listenWithDevice(language) {
