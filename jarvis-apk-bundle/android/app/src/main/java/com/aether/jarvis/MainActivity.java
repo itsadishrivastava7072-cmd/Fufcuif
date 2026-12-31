@@ -23,6 +23,10 @@ public class MainActivity extends BridgeActivity {
         applyWakeWordWindowFlags(intent);
     }
 
+    public void showOnLockScreen() {
+        applyWakeWordWindowFlags(getIntent());
+    }
+
     private void applyWakeWordWindowFlags(Intent intent) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
