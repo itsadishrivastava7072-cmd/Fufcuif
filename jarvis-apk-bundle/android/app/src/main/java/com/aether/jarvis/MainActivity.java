@@ -1,63 +1,49 @@
 package com.aether.jarvis;
 
+import android.app.KeyguardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
 import android.os.Bundle;
-import androidx.activity.EdgeToEdge;
-import com.getcapacitor.Bridge;
+import android.view.WindowManager;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
-
     @Override
-    protected void onCreate(Bundle savedInstanceState) {
+    public void onCreate(Bundle savedInstanceState) {
         registerPlugin(JarvisDevicePlugin.class);
         super.onCreate(savedInstanceState);
-        EdgeToEdge.enable(this);
         applyWakeWordWindowFlags(getIntent());
     }
 
     @Override
-    public void onPause() {
-        dispatchAppVisibilityEvent("jarvis:background");
-        super.onPause();
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        applyWakeWordWindowFlags(intent);
     }
 
-    @Override
-    public void onResume() {
-        super.onResume();
-        dispatchAppVisibilityEvent("jarvis:foreground");
-    }
-
-    private void dispatchAppVisibilityEvent(String eventName) {
-        Bridge bridge = getBridge();
-        if (bridge != null && bridge.getWebView() != null) {
-            bridge.getWebView().evaluateJavascript(
-                "window.dispatchEvent(new Event('" + eventName + "'))",
-                null
-            );
-        }
-    }
-
-    public void showOnLockScreen() {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
+    private void applyWakeWordWindowFlags(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true);
             setTurnScreenOn(true);
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null) {
+                km.requestDismissKeyguard(this, null);
+            }
         } else {
             getWindow().addFlags(
-                android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                    android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
             );
         }
 
-        @Override
-        protected void onNewIntent(android.content.Intent intent) {
-            super.onNewIntent(intent);
-            setIntent(intent);
-            applyWakeWordWindowFlags(intent);
-        }
-
-        private void applyWakeWordWindowFlags(android.content.Intent intent) {
-            if (intent != null && intent.getBooleanExtra("wake_word_activation", false)) {
-                showOnLockScreen();
+        if (intent != null && intent.getBooleanExtra("auto_listen", false)) {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().postDelayed(() -> {
+                    getBridge().eval("window.dispatchEvent(new CustomEvent('jarvis-wake-word'));", null);
+                }, 600);
             }
         }
     }
