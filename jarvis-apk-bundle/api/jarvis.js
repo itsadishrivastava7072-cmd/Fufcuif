@@ -1,52 +1,50 @@
-import { handleRequest } from "../proxy/worker.js";
+package com.aether.jarvis;
 
-export const config = {
-  api: {
-    bodyParser: false
-  }
-};
+import android.app.KeyguardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.WindowManager;
+import com.getcapacitor.BridgeActivity;
 
-async function readBody(request, limit) {
-  const chunks = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > limit) throw new Error("Request body is too large.");
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
-}
+public class MainActivity extends BridgeActivity {
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(JarvisDevicePlugin.class);
+        super.onCreate(savedInstanceState);
+        applyWakeWordWindowFlags(getIntent());
+    }
 
-export default async function handler(request, response) {
-  const endpoint = request.query?.endpoint;
-  if (endpoint !== "chat" && endpoint !== "transcribe" && endpoint !== "health") {
-    response.status(404).json({ error: "Not found." });
-    return;
-  }
-  try {
-    const url = new URL(request.url, `https://${request.headers.host || "localhost"}`);
-    url.pathname = `/${endpoint}`;
-    const headers = new Headers(request.headers);
-    headers.delete("host");
-    const body = request.method === "GET" || request.method === "HEAD"
-      ? undefined
-      : await readBody(request, endpoint === "transcribe" ? 22 * 1024 * 1024 : 600 * 1024);
-    const proxyRequest = new Request(url, {
-      method: request.method,
-      headers,
-      body,
-      duplex: "half"
-    });
-    const result = await handleRequest(proxyRequest, {
-      GROQ_API_KEY: process.env.GROQ_API_KEY,
-      ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS
-    });
-    response.status(result.status);
-    result.headers.forEach((value, key) => response.setHeader(key, value));
-    response.send(Buffer.from(await result.arrayBuffer()));
-  } catch (error) {
-    const tooLarge = error.message === "Request body is too large.";
-    response.status(tooLarge ? 413 : 502)
-      .json({ error: tooLarge ? error.message : "The AI proxy could not complete the request." });
-  }
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        applyWakeWordWindowFlags(intent);
+    }
+
+    private void applyWakeWordWindowFlags(Intent intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true);
+            setTurnScreenOn(true);
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null) {
+                km.requestDismissKeyguard(this, null);
+            }
+        } else {
+            getWindow().addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
+                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+            );
+        }
+
+        if (intent != null && intent.getBooleanExtra("auto_listen", false)) {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                getBridge().getWebView().postDelayed(() -> {
+                    getBridge().eval("window.dispatchEvent(new CustomEvent('jarvis-wake-word'));", null);
+                }, 600);
+            }
+        }
+    }
 }
